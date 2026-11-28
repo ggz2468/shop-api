@@ -249,6 +249,142 @@ Request body：
 
 資料庫 rollback 不會自動還原已清空的外部 cache，提交後事件失敗也不會自動撤銷訂單；相關補償與鎖租期逾時情境不在目前已驗證的保證範圍內。
 
+## 訂單選項
+
+```http
+GET /api/orders/options
+```
+
+### 身份驗證與參數
+
+公開 API，訪客無須登入、Cookie 或 XSRF header。不需要 path、query 或 body 參數；使用獨立的 `throttle:order-options`。
+
+### 回應
+
+| HTTP status | 情境 |
+|---|---|
+| `200` | 回傳訂單字典與預設選項 |
+| `429` | 超過限流，包含 `Retry-After` |
+
+成功回應只包裝 `data`。各字典項目含 `value`（API 使用值）、`code`（Enum 名稱）、`label`（顯示文字）。
+
+| `data` 欄位 | 內容 |
+|---|---|
+| `order_statuses` | 整數：`1` CANCELED、`2` COMPLETED、`3` STOCKING、`4` DELIVERING、`5` DELIVERED |
+| `payment_statuses` | 整數：`1` UNPAID、`2` PENDING、`3` PAID、`4` FAILED、`5` REFUNDED |
+| `payment_methods` | 整數：`1` CREDIT_CARD、`2` ATM、`3` CVS、`4` BARCODE |
+| `shipping_methods` | 整數：`1` HOME_DELIVERY、`2` CONVENIENCE_STORE |
+| `store_types` | 字串：`UNIMART`、`FAMI`、`HILIFE` |
+| `defaults` | `payment_method: 1`（信用卡）、`shipping_method: 1`（宅配） |
+
+### 副作用
+
+唯讀；不查詢個別訂單或會員付款資料。預設值供前端初始化表單，不代表建立訂單時可以省略必填欄位。
+
+### 限流
+
+每分鐘 120 次（可解析會員時以會員 ID 計，否則以 IP 計），每 IP 每小時 1,000 次。與 `orders` 讀取／寫入額度分離。
+
+### 規格狀態與相關文件
+
+- [業務規則](../business-rules/order-rules.md#訂單選項)
+- [測試案例](../test-cases/orders.md#訂單選項)
+
+## 取得付款結帳資料
+
+```http
+GET /api/orders/{order}/payment-checkout
+```
+
+### 身份驗證與參數
+
+需要 `auth:sanctum`；SPA 以 Session Cookie 驗證，GET 不需 XSRF header。`{order}` 為數字訂單 ID，不需要 request body。
+
+### 可查詢條件
+
+僅限本人的備貨中、未付款訂單。依交易 ID 降冪選擇該訂單最新的 PENDING 交易；其他狀態不參與選擇。
+
+### 回應
+
+| HTTP status | 情境 |
+|---|---|
+| `200` | 最新待付款交易已有兩種 payload |
+| `202` | 最新待付款交易缺少 `request_payload` 或 `checkout_payload`，不改用舊交易 |
+| `401` | 未登入或 Session 失效 |
+| `404` | 路徑格式非法、訂單不存在、非本人訂單，或符合訂單條件但無 PENDING 交易 |
+| `409` | 訂單不在備貨中，或付款狀態不是未付款 |
+| `429` | 超過讀取限流，包含 `Retry-After` |
+
+`200` 只包裝 `data`，欄位如下：
+
+| 欄位 | 說明 |
+|---|---|
+| `order_id`、`order_number`、`payment_transaction_id` | 訂單 ID、訂單編號、付款交易 ID |
+| `provider`、`provider_name` | 金流 Enum 數值與小寫名稱，例如 `ecpay` |
+| `status`、`payment_method`、`amount`、`currency` | 交易狀態、交易付款方式、付款金額與幣別 |
+| `checkout_payload` | 付款表單的 `action` 與 `method` |
+| `request_payload` | 提交至金流的表單欄位，不含金流回呼的 `response_payload` |
+
+`202` 包含 `message`（「付款資料產生中，請稍後再試。」），以及 `data.order_id`、`payment_transaction_id`、`provider`、`status`、`ready: false`。客戶端可稍後重查，不應提交舊表單。交易是否存在與 payload 是否就緒是不同情境。
+
+### 副作用
+
+唯讀，不建立交易、不更新訂單或交易，也不代替客戶端提交付款。
+
+### 限流
+
+與訂單列表及詳情共用 `orders` 讀取額度：每會員每分鐘 60 次、每 IP 每小時 500 次。
+
+### 規格狀態與相關文件
+
+- [業務規則](../business-rules/order-rules.md#取得付款結帳資料)
+- [測試案例](../test-cases/orders.md#取得付款結帳資料)
+- [Session／CSRF 架構](../architecture/authentication.md)
+
+## 建立付款交易
+
+```http
+POST /api/orders/{order}/payment-transactions
+```
+
+### 身份驗證與參數
+
+需要 `auth:sanctum`；SPA 使用 Session Cookie，Stateful POST 須攜帶有效 `X-XSRF-TOKEN`。`{order}` 為數字訂單 ID，不需要 request body 或 `Idempotency-Key`。金額與付款方式由訂單取得。
+
+### 可建立條件
+
+僅限本人的備貨中訂單，付款狀態須為未付款或失敗，且不得有任何 PENDING／AUTHORIZED 交易。詳情 API 的操作資格只是提示，POST 取得訂單鎖後會重驗。
+
+### 回應
+
+| HTTP status | 情境 |
+|---|---|
+| `201` | 成功建立待付款交易 |
+| `401` | 未登入或 Session 失效 |
+| `404` | 路徑格式非法、訂單不存在或不屬本人 |
+| `409` | 已有進行中的交易，或訂單／付款狀態不符合 |
+| `419` | Stateful request 的 CSRF 驗證失敗 |
+| `429` | 超過寫入限流，包含 `Retry-After` |
+| `500` | 建立交易或準備付款資料失敗，不暴露內部資訊 |
+
+`201` 包含 `message`（「付款交易已建立。」）與交易 `data`：`order_id`、`order_number`、`payment_transaction_id`、`provider`、`provider_name`、`amount`、`currency`、`status`、`payment_method`、`request_payload`、`checkout_payload`。欄位用途同[取得付款結帳資料](#取得付款結帳資料)的 `200`。
+
+付款交易服務回傳錯誤時，回應為 `message` 與 `data: null`；路由、身份、CSRF 或限流中介層提前拒絕時，由各自的框架錯誤格式回應。`409` 訊息區分「已有進行中的付款交易」與「此訂單目前無法建立付款交易」。
+
+### 副作用
+
+新增一筆 PENDING 交易，並同步執行 `PaymentInitiated` 準備 payload。重試付款失敗訂單時，將訂單付款狀態改回未付款並保留舊交易；狀態更新、交易與付款資料寫入在同一資料庫交易中。重複提交若已有進行中交易，回傳 `409`，不重複建立，也不回傳原交易為成功。
+
+### 限流
+
+與建立／取消訂單共用 `orders` 寫入額度：每會員每分鐘 10 次、每 IP 每小時 50 次；與讀取額度分離。
+
+### 規格狀態與相關文件
+
+- [業務規則](../business-rules/order-rules.md#建立付款交易)
+- [測試案例](../test-cases/orders.md#建立付款交易)
+- [Session／CSRF 架構](../architecture/authentication.md)
+
 ## 取消訂單
 
 ```http

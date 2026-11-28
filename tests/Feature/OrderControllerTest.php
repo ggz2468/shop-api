@@ -2960,6 +2960,44 @@ class OrderControllerTest extends TestCase
         $this->assertSame(12, $variant->refresh()->stock_quantity);
     }
 
+    /**
+     * 訂單付款: Session GET 不需 XSRF header；POST 缺失或偽造 Token 不得建立付款交易，合法 Token 才進入業務判定。
+     */
+    public function test_payment_routes_use_session_authentication_and_require_csrf_only_for_the_write(): void
+    {
+        config()->set('cache.default', 'array');
+        $member = Member::factory()->create();
+        $order = Order::factory()->for($member)->create([
+            'status' => Status::STOCKING->value,
+            'payment_status' => PaymentStatus::UNPAID->value,
+        ]);
+        $payment = PaymentTransaction::factory()->for($order)->create([
+            'status' => PaymentTransactionStatus::PENDING->value,
+            'request_payload' => null,
+            'checkout_payload' => null,
+        ]);
+        $cookies = $this->loginMemberSession($member);
+        $this->flushHeaders();
+        $this->withHeader('Origin', 'http://localhost');
+
+        $this->getJson("/api/orders/{$order->id}/payment-checkout")
+            ->assertAccepted()
+            ->assertJsonPath('data.payment_transaction_id', $payment->id);
+
+        $uri = "/api/orders/{$order->id}/payment-transactions";
+        $this->app['auth']->forgetGuards();
+        $this->postJson($uri)->assertStatus(419);
+        $this->app['auth']->forgetGuards();
+        $this->withHeader('X-XSRF-TOKEN', 'invalid-xsrf-token')->postJson($uri)->assertStatus(419);
+
+        $this->app['auth']->forgetGuards();
+        $this->withHeader('X-XSRF-TOKEN', $cookies['XSRF-TOKEN'])->postJson($uri)
+            ->assertConflict()
+            ->assertJsonPath('message', '已有進行中的付款交易。');
+        $this->assertSame([$payment->id], $order->paymentTransactions()->pluck('id')->all());
+        $this->assertSame(0, $member->tokens()->count());
+    }
+
     private function loginMemberSession(Member $member): array
     {
         config()->set('session.driver', 'array');

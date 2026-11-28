@@ -374,6 +374,113 @@ fixture 完成後停止子行程，刪除自身資料及 cache 目錄，不全�
 - Redis 失聯、所有死結交錯、清空 cache 後提交失敗、提交後事件／通知失敗的補償，以及外部金流付款、對帳／退款，不在上述測試完整保證內。
 - 既有驗證案例涵蓋表列輸入，不表示所有欄位型別、長度邊界或未知欄位皆有獨立案例。
 
+## 訂單選項
+
+**API Endpoint：** `GET /api/orders/options`
+
+- API 規格：[訂單選項](../api/orders.md#訂單選項)
+- 業務規則：[訂單選項](../business-rules/order-rules.md#訂單選項)
+- Feature Test：[OrderOptionsControllerTest.php](../../tests/Feature/OrderOptionsControllerTest.php)
+
+### 1. 公開字典與預設值
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| 訪客查詢訂單選項 | `200`；精確比對五種字典的 `value`／`code`／`label`，以及信用卡與宅配預設值 | `test_guest_can_get_order_options` |
+
+### 2. RateLimiter
+
+以真實 HTTP 請求、array cache 及測試時鐘驗證邊界。
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| 訪客同 IP 連續請求至分鐘門檻 | 前 120 次 `200`；第 121 次 `429` 且有 `Retry-After`；另一 IP 可用，原 IP 61 秒後恢復 | `test_order_options_are_rate_limited` |
+| 同 IP 跨分鐘累積至小時門檻 | 前 1,000 次 `200`；第 1,001 次 `429` 且有 `Retry-After`，再過一分鐘仍受限；自首筆起 3,601 秒後恢復 | `test_order_options_enforce_the_ip_hour_limit_until_it_expires` |
+
+## 取得付款結帳資料
+
+**API Endpoint：** `GET /api/orders/{order}/payment-checkout`
+
+- API 規格：[取得付款結帳資料](../api/orders.md#取得付款結帳資料)
+- 業務規則：[取得付款結帳資料](../business-rules/order-rules.md#取得付款結帳資料)
+- Feature Test：[OrderPaymentCheckoutControllerTest.php](../../tests/Feature/OrderPaymentCheckoutControllerTest.php)
+
+### 1. 身份、路由與所有權
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| 未登入 | `401` | `test_guest_cannot_show_payment_checkout` |
+| 查詢他人訂單 | `404`，找不到付款資料 | `test_member_cannot_show_payment_checkout_for_another_members_order` |
+| 指定不存在的數字 ID | `404` | `test_show_returns_not_found_when_order_does_not_exist` |
+| 訂單 ID 不符合路由數字格式 | `404` | [OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php)：`test_order_action_routes_reject_non_numeric_identifiers` |
+| 真實 Session 登入後，不帶 XSRF header 讀取本人訂單的未就緒交易 | `202` 且回傳正確交易 ID，不需 PAT | [OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php)：`test_payment_routes_use_session_authentication_and_require_csrf_only_for_the_write` |
+
+### 2. 交易選擇、就緒狀態與唯讀
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| 有多筆待付款交易，且更高 ID 的交易已過期 | `200`、取最新 PENDING 的訂單、交易、provider、金額及付款表單欄位；不回傳 `response_payload`，訂單與交易完整快照不變 | `test_show_returns_latest_pending_payment_checkout_payload` |
+| 兩種 payload 都沒有 | `202`，回傳訊息及訂單／交易識別、provider、status、`ready: false` | `test_show_returns_accepted_when_payment_checkout_payload_is_not_ready` |
+| 僅缺 request payload | `202`、`ready: false` | `test_show_returns_accepted_when_request_payload_is_not_ready` |
+| 僅缺 checkout payload | `202`、`ready: false` | `test_show_returns_accepted_when_checkout_payload_is_not_ready` |
+| 最新 PENDING 未就緒，但較舊的 PENDING 已就緒 | `202` 指向最新交易，不回退使用舊交易 | `test_show_returns_accepted_when_latest_pending_payment_transaction_is_not_ready` |
+| 有歷史失敗交易，沒有 PENDING | `404`，找不到可付款的交易資料 | `test_show_returns_not_found_when_order_has_no_pending_payment_transaction` |
+| 訂單已付款，即使存在 PENDING 交易 | `409`，目前無法付款 | `test_show_returns_conflict_when_order_is_already_paid` |
+| 訂單付款狀態為處理中、失敗或退款 | 皆 `409` | `test_show_returns_conflict_when_payment_status_is_not_unpaid` |
+| 訂單已取消，即使存在 PENDING 交易 | `409` | `test_show_returns_conflict_when_order_is_canceled` |
+| 訂單狀態不在備貨中 | `409` | `test_show_returns_conflict_when_order_status_is_not_stocking` |
+
+### 3. Service 局部測試與限流
+
+[OrderPaymentCheckoutServiceTest.php](../../tests/Unit/OrderPaymentCheckoutServiceTest.php) 直接驗證 Service：`test_show_returns_not_found_when_order_does_not_belong_to_member`、`test_show_returns_latest_pending_payment_checkout_payload_for_order_member`、`test_show_returns_accepted_when_latest_pending_payment_transaction_is_not_ready`、`test_show_returns_conflict_when_order_status_is_not_stocking`，分別對應所有權 `404`、最新待付款交易 `200`、不回退的 `202` 及資格衝突 `409`。
+
+讀取限流使用 `orders`，沿用[訂單列表](#訂單列表)章節的共用讀取額度案例，不在此重複小時門檻與隔離測試。`200` 不是付款成功，也不保證稍後提交表單仍有效。
+
+## 建立付款交易
+
+**API Endpoint：** `POST /api/orders/{order}/payment-transactions`
+
+- API 規格：[建立付款交易](../api/orders.md#建立付款交易)
+- 業務規則：[建立付款交易](../business-rules/order-rules.md#建立付款交易)
+- Feature Test：[OrderPaymentTransactionControllerTest.php](../../tests/Feature/OrderPaymentTransactionControllerTest.php)
+- 並行測試：[OrderPaymentTransactionConcurrencyTest.php](../../tests/Feature/OrderPaymentTransactionConcurrencyTest.php)
+
+### 1. 身份、路由與所有權
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| 未登入 | `401` | `test_guest_cannot_create_payment_transaction` |
+| 指定他人訂單 | `404`，找不到付款資料 | `test_member_cannot_create_payment_transaction_for_another_members_order` |
+| 指定不存在的數字 ID | `404` | `test_store_returns_not_found_when_order_does_not_exist` |
+| 訂單 ID 不符合路由數字格式 | `404`，不新增交易 | [OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php)：`test_order_action_routes_reject_non_numeric_identifiers` |
+| 真實 Session 登入；POST 無 XSRF header、帶偽造 Token、帶有效 Token | 前兩者 `419`；有效 Token 通過 CSRF，因已有待付款交易回 `409`，不新增交易且無 PAT | [OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php)：`test_payment_routes_use_session_authentication_and_require_csrf_only_for_the_write` |
+
+### 2. 建立、重試、衝突與回滾
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| 未付款、備貨中且沒有交易 | `201`，建立 PENDING 交易，使用訂單金額及付款方式、ECPay／TWD；編號符合格式，回傳簽章與付款表單資料 | `test_store_creates_payment_transaction_and_returns_checkout_payload_for_unpaid_order` |
+| 付款失敗後重試 | `201`，保留舊交易並新增不同 ID／交易編號的 PENDING 交易，訂單付款狀態回到未付款 | `test_store_creates_new_payment_transaction_after_payment_failed` |
+| 舊交易已取消或已過期 | 兩種狀態均不阻擋；`201` 且新交易為 PENDING | `test_store_creates_new_payment_transaction_after_terminal_unpaid_transaction` |
+| 存在 PENDING 或 AUTHORIZED | `409`，已有進行中的付款交易，交易數不增加 | `test_store_returns_conflict_when_order_has_active_payment_transaction` |
+| 備貨中但付款為已付款／處理中／退款，或未付款但訂單為已取消／配送中／已送達／已完成 | 皆 `409`，訂單目前無法建立付款交易，不新增交易 | `test_store_returns_conflict_when_order_is_not_payable` |
+| 讀取詳情時可建立，之後出現 PENDING／AUTHORIZED，或訂單已付款／取消 | POST 重新判定而回 `409`，不新增交易；重新查詳情時資格為 false | `test_store_rechecks_eligibility_after_order_detail_was_read` |
+| 連續提交同一訂單兩次 | `201`／`409`，只留一筆待付款交易 | `test_store_does_not_create_duplicate_pending_payment_transaction` |
+| mock 交易建立拋出非預期錯誤 | 通用 `500`，不洩漏內部訊息，不新增交易 | `test_store_returns_generic_message_when_payment_transaction_creation_fails` |
+| 重試時先把訂單改成未付款，且新交易已 INSERT，接著注入真實 SQL 錯誤 | 確認寫入在流程自己的 transaction 內；回傳通用 `500`、`data: null`，訂單還原為失敗，舊交易快照完整，新交易回滾 | `test_store_rolls_back_order_status_and_new_transaction_after_a_sql_failure` |
+
+### 3. 併發、限流與保證範圍
+
+| 情境 | 預期結果 | 測試方法 |
+|---|---|---|
+| MySQL 連線持有訂單鎖並建立待付款交易，另一 process 同時送 HTTP 請求 | 第一筆交易提交後，等待方回 `409`，只留一筆交易 | `test_concurrent_request_waits_for_order_lock_and_does_not_create_a_second_active_payment_transaction` |
+| 同一筆付款失敗的訂單收到兩個 HTTP 重試請求，第一個先取得鎖並提交 | 第一個回 `201`；第二個取得鎖後回 `409`。僅新增一筆 `PENDING`，庫存不變 | `test_payment_retry_control_serializes_two_real_requests_at_the_order_lock` |
+| 同一筆付款失敗的訂單收到兩個 HTTP 重試請求；第一個在新增交易後暫停，第二個進入 MySQL 訂單鎖等待，第一個再觸發 SQL 錯誤 | 第一個回通用 `500`，其交易回滾；第二個取得鎖後回 `201`。原 `FAILED` 交易不變，訂單回到 `UNPAID`，唯一新增的 `PENDING` 交易 ID 與第二個回應一致 | `test_waiting_payment_retry_succeeds_after_the_first_request_rolls_back` |
+| 與取消競爭，雙方各先取得訂單鎖 | 取消先則建立被拒絕；交易先建立則取消流程一併取消該待付款交易 | [OrderCancellationConcurrencyTest.php](../../tests/Feature/OrderCancellationConcurrencyTest.php)：`test_cancellation_and_payment_retry_do_not_leave_an_active_transaction_on_a_canceled_order` |
+| 與取消共用會員分鐘寫入額度 | 兩支路由累計至門檻後拒絕寫入，不影響詳情讀取或其他會員 | [OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php)：`test_member_minute_bucket_is_shared_across_orders_and_payment_writes_but_not_reads_or_other_members` |
+
+Session 案例使用實際登入與 middleware，但以 array session 執行；並行案例使用獨立連線／process 與測試專用 PAT。共用 IP 小時限制見[取消訂單](#取消訂單)的 RateLimiter 案例。交易建立及回滾驗證不代表對外付款、供應商故障或對帳已涵蓋。
+
 ## 取消訂單
 
 **API Endpoint：** `PATCH /api/orders/{order}/cancel`
@@ -460,7 +567,6 @@ fixture 完成後停止子行程，刪除自身資料及 cache 目錄，不全�
 
 | 情境 | 預期結果 | 測試方法 |
 |---|---|---|
-| 兩個付款重試請求 | `201`／`409`，僅一筆新待付款交易 | `test_payment_retry_control_serializes_two_real_requests_at_the_order_lock` |
 | 真實 checkout process | `201`，扣兩筆庫存、建立訂單明細及付款交易 | `test_checkout_process_control_executes_the_real_order_creation_flow` |
 | 真實 checkout 在交易內訂單查詢前／庫存讀取後暫停，沒有取消回補 | 兩個閘門皆可正常放行；庫存各 1、購買各 3 回傳 `409`，庫存及既有付款交易不變，不建立新訂單 | `test_insufficient_checkout_control_synchronizes_stock_reads_without_mutations` |
 | 真實物流工作與簽章回呼 | 建立並送單一次，回呼成功轉為配送中，庫存不變 | `test_shipment_process_control_executes_real_workers_and_signed_callback` |

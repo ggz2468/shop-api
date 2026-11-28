@@ -58,7 +58,7 @@ class OrderPaymentCheckoutControllerTest extends TestCase
     }
 
     /**
-     * 付款結帳資料: 回傳此訂單最新一筆可付款交易的付款頁 payload。
+     * 付款結帳資料: 較新的終止交易不得遮蔽最新待付款交易，且讀取不得修改訂單或交易。
      */
     public function test_show_returns_latest_pending_payment_checkout_payload(): void
     {
@@ -115,6 +115,12 @@ class OrderPaymentCheckoutControllerTest extends TestCase
             ],
         ]);
 
+        PaymentTransaction::factory()->for($order)->create([
+            'status' => PaymentTransactionStatus::EXPIRED->value,
+        ]);
+        $orderBefore = $order->refresh()->getAttributes();
+        $transactionsBefore = $order->paymentTransactions()->orderBy('id')->get()->map->getAttributes()->all();
+
         $response = $this->getJson("/api/orders/{$order->id}/payment-checkout");
 
         $response->assertOk()
@@ -122,6 +128,7 @@ class OrderPaymentCheckoutControllerTest extends TestCase
             ->assertJsonPath('data.order_number', 'ORD202609080001')
             ->assertJsonPath('data.payment_transaction_id', $paymentTransaction->id)
             ->assertJsonPath('data.provider', Provider::ECPAY->value)
+            ->assertJsonPath('data.provider_name', 'ecpay')
             ->assertJsonPath('data.status', PaymentTransactionStatus::PENDING->value)
             ->assertJsonPath('data.payment_method', PaymentTransactionPaymentMethod::CREDIT_CARD->value)
             ->assertJsonPath('data.amount', 1280)
@@ -131,7 +138,10 @@ class OrderPaymentCheckoutControllerTest extends TestCase
             ->assertJsonPath('data.request_payload.MerchantID', '3002599')
             ->assertJsonPath('data.request_payload.MerchantTradeNo', 'PAY202609080001')
             ->assertJsonPath('data.request_payload.ChoosePayment', 'Credit')
-            ->assertJsonPath('data.request_payload.CheckMacValue', 'CHECK_MAC_VALUE');
+            ->assertJsonPath('data.request_payload.CheckMacValue', 'CHECK_MAC_VALUE')
+            ->assertJsonMissingPath('data.response_payload');
+        $this->assertSame($orderBefore, $order->refresh()->getAttributes());
+        $this->assertSame($transactionsBefore, $order->paymentTransactions()->orderBy('id')->get()->map->getAttributes()->all());
     }
 
     /**

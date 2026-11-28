@@ -12,7 +12,9 @@ use App\Models\Member;
 use App\Models\Order;
 use App\Models\PaymentTransaction;
 use App\Services\PaymentTransactionService;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\Sanctum;
 use Mockery;
 use Tests\TestCase;
@@ -294,6 +296,49 @@ class OrderPaymentTransactionControllerTest extends TestCase
         $secondResponse->assertConflict()
             ->assertJsonPath('message', '已有進行中的付款交易。');
         $this->assertSame(1, PaymentTransaction::query()->where('order_id', $order->id)->count());
+    }
+
+    /**
+     * 建立付款交易: 重試完成狀態更新與交易 INSERT 後若 SQL 失敗，兩者須一併回滾。
+     */
+    public function test_store_rolls_back_order_status_and_new_transaction_after_a_sql_failure(): void
+    {
+        $this->configureEcpay();
+        $member = Member::factory()->create();
+        Sanctum::actingAs($member);
+        $order = $this->createPayableOrder($member, ['payment_status' => PaymentStatus::FAILED->value]);
+        $previous = PaymentTransaction::factory()->for($order)->create(['status' => PaymentTransactionStatus::FAILED->value]);
+        $orderBefore = $order->refresh()->getAttributes();
+        $previousBefore = $previous->refresh()->getAttributes();
+        $baseline = DB::transactionLevel();
+        $writeState = null;
+
+        DB::listen(static function (QueryExecuted $query) use ($order, &$writeState): void {
+            if ($writeState !== null || ! preg_match('/^insert into [`"]?payment_transactions[`"]?\s/i', $query->sql)) {
+                return;
+            }
+
+            $writeState = [
+                $query->connection->transactionLevel(),
+                $order->fresh()->payment_status,
+                $order->paymentTransactions()->count(),
+            ];
+            $query->connection->statement('UPDATE payment_transactions SET payment_retry_test_missing_column = 1 WHERE id = ?', [-1]);
+        });
+
+        $response = $this->postJson("/api/orders/{$order->id}/payment-transactions");
+
+        $response->assertInternalServerError()->assertExactJson([
+            'message' => '付款交易建立失敗，請稍後再試。',
+            'data' => null,
+        ]);
+        $this->assertNotNull($writeState, 'The failure must be injected after the new transaction INSERT.');
+        $this->assertGreaterThan($baseline, $writeState[0]);
+        $this->assertSame([PaymentStatus::UNPAID->value, 2], array_slice($writeState, 1));
+        $this->assertSame($baseline, DB::transactionLevel());
+        $this->assertSame($orderBefore, $order->refresh()->getAttributes());
+        $this->assertSame($previousBefore, $previous->refresh()->getAttributes());
+        $this->assertSame(1, $order->paymentTransactions()->count());
     }
 
     private function configureEcpay(): void

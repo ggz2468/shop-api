@@ -22,13 +22,14 @@ use Illuminate\Database\ConnectionInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\DataProvider;
-use Symfony\Component\Process\InputStream;
 use Symfony\Component\Process\Process;
+use Tests\Support\RunsConcurrentRequests;
 use Tests\TestCase;
 
 class OrderCancellationConcurrencyTest extends TestCase
 {
     use RefreshDatabase;
+    use RunsConcurrentRequests;
 
     private const string CONNECTION = 'order_cancellation_concurrency';
 
@@ -44,9 +45,6 @@ class OrderCancellationConcurrencyTest extends TestCase
 
     /** @var array<int, ProductVariant> */
     private array $variants = [];
-
-    /** @var array<int, array{process: Process, input: InputStream}> */
-    private array $requests = [];
 
     private string $token;
 
@@ -103,13 +101,7 @@ class OrderCancellationConcurrencyTest extends TestCase
     protected function tearDown(): void
     {
         try {
-            foreach ($this->requests as $request) {
-                if ($request['process']->isRunning()) {
-                    $request['process']->stop();
-                }
-
-                $request['input']->close();
-            }
+            $this->stopRequestProcesses();
 
             if (isset($this->connection)) {
                 while ($this->connection->transactionLevel() > 0) {
@@ -155,32 +147,6 @@ class OrderCancellationConcurrencyTest extends TestCase
         }
 
         $this->assertCanceledState();
-    }
-
-    /**
-     * 並行測試控制案例: 兩個付款重試請求應透過訂單鎖序列化，僅建立一筆新待付款交易，驗證同步機制有效。
-     */
-    public function test_payment_retry_control_serializes_two_real_requests_at_the_order_lock(): void
-    {
-        $this->order->update(['payment_status' => PaymentStatus::FAILED->value]);
-        $this->payment->update(['status' => TransactionStatus::FAILED->value]);
-        $first = $this->startRequest('retry', true);
-        $this->waitForMarker($first, 'ORDER_LOCKED');
-        $second = $this->startRequest('retry');
-        $this->waitForMarker($second, 'BEFORE_ORDER_LOCK');
-        $this->assertStringNotContainsString('ORDER_LOCKED', $second->getOutput());
-        $this->requests[spl_object_id($first)]['input']->write("CONTINUE\n");
-
-        $firstResult = $this->response($first);
-        $secondResult = $this->response($second);
-
-        $this->assertSame(201, $firstResult['status']);
-        $this->assertSame(409, $secondResult['status']);
-        $this->assertOrderFirstLocking($firstResult['trace']);
-        $this->assertOrderFirstLocking($secondResult['trace']);
-        $this->assertSame(2, $this->order->paymentTransactions()->count());
-        $this->assertSame(1, $this->order->paymentTransactions()->where('status', TransactionStatus::PENDING->value)->count());
-        $this->assertStock(false);
     }
 
     /**
@@ -364,7 +330,7 @@ class OrderCancellationConcurrencyTest extends TestCase
         $second = $this->startRequest($cancelFirst ? 'checkout' : 'cancel', false, [], $options);
         $this->waitForMarker($second, 'BEFORE_STOCK_WRITE');
         $this->assertStringNotContainsString('STOCK_WRITTEN', $second->getOutput());
-        $this->requests[spl_object_id($first)]['input']->write("CONTINUE\n");
+        $this->continueRequest($first);
         $firstResult = $this->response($first);
         $secondResult = $this->response($second);
         [$cancelResult, $checkoutResult] = $cancelFirst ? [$firstResult, $secondResult] : [$secondResult, $firstResult];
@@ -413,7 +379,7 @@ class OrderCancellationConcurrencyTest extends TestCase
         $this->waitForMarker($second, 'BEFORE_STOCK_WRITE');
         $this->assertStringContainsString('ORDER_LOCKED', $second->getOutput());
         $this->assertStringNotContainsString('STOCK_WRITTEN', $second->getOutput());
-        $this->requests[spl_object_id($first)]['input']->write("CONTINUE\n");
+        $this->continueRequest($first);
 
         foreach ([$this->response($first), $this->response($second)] as $result) {
             $this->assertSame(200, $result['status']);
@@ -450,20 +416,20 @@ class OrderCancellationConcurrencyTest extends TestCase
             $checkout = $this->startRequest('checkout', true, [], $options);
             $this->waitForMarker($checkout, 'BEFORE_CHECKOUT_READ');
             $this->assertStringNotContainsString('STOCK_READ_COMPLETED', $checkout->getOutput());
-            $this->requests[spl_object_id($cancel)]['input']->write("CONTINUE\n");
+            $this->continueRequest($cancel);
             $cancelResult = $this->response($cancel);
-            $this->requests[spl_object_id($checkout)]['input']->write("CONTINUE\n");
+            $this->continueRequest($checkout);
             $checkoutResult = $this->response($checkout);
         } else {
             $checkout = $this->startRequest('checkout', true, [], $options);
             $this->waitForMarker($checkout, 'STOCK_READ_COMPLETED');
             $cancel = $this->startRequest('cancel', true, [], ['pause_at' => 'stock']);
             $this->waitForMarker($cancel, 'STOCK_WRITTEN');
-            $this->requests[spl_object_id($checkout)]['input']->write("CONTINUE\n");
+            $this->continueRequest($checkout);
             $checkoutResult = $this->response($checkout);
             $this->assertSame(409, $checkoutResult['status']);
             $this->assertSame(0, $this->checkoutMember->orders()->count());
-            $this->requests[spl_object_id($cancel)]['input']->write("CONTINUE\n");
+            $this->continueRequest($cancel);
             $cancelResult = $this->response($cancel);
         }
 
@@ -619,7 +585,7 @@ class OrderCancellationConcurrencyTest extends TestCase
     {
         $process = $this->startRequest('checkout', true, [], $this->prepareCheckout('stock'));
         $this->waitForMarker($process, 'STOCK_WRITTEN');
-        $this->requests[spl_object_id($process)]['input']->write("CONTINUE\n");
+        $this->continueRequest($process);
 
         $result = $this->response($process);
 
@@ -643,7 +609,7 @@ class OrderCancellationConcurrencyTest extends TestCase
         }
         $process = $this->startRequest('checkout', true, [], $this->prepareCheckout($pauseAt));
         $this->waitForMarker($process, $marker);
-        $this->requests[spl_object_id($process)]['input']->write("CONTINUE\n");
+        $this->continueRequest($process);
         $result = $this->response($process);
 
         $this->assertSame(409, $result['status']);
@@ -746,9 +712,7 @@ class OrderCancellationConcurrencyTest extends TestCase
         $second = $this->startRequest($cancelFirst ? $otherAction : 'cancel', false, $payload);
         $this->waitForMarker($second, 'BEFORE_ORDER_LOCK');
         $this->assertStringNotContainsString('ORDER_LOCKED', $second->getOutput(), 'The second request must not acquire the order lock before the first releases it.');
-        $input = $this->requests[spl_object_id($first)]['input'];
-        $input->write("CONTINUE\n");
-        $input->close();
+        $this->continueRequest($first);
 
         $firstResult = $this->response($first);
         $secondResult = $this->response($second);
@@ -758,7 +722,7 @@ class OrderCancellationConcurrencyTest extends TestCase
 
     private function startRequest(string $action, bool $pauseAfterOrderLock = false, array $payload = [], array $options = []): Process
     {
-        $script = <<<'PHP'
+        $script = self::requestGateScript().<<<'PHP'
 require $argv[1].'/vendor/autoload.php';
 $app = require $argv[1].'/bootstrap/app.php';
 $kernel = $app->make(\Illuminate\Contracts\Http\Kernel::class);
@@ -777,16 +741,12 @@ $trace = [];
 $paused = false;
 $orderLocked = false;
 $pauseAt = $options['pause_at'] ?? 'order';
-$gate = static function () use (&$paused, $argv): void {
+$pause = static function () use (&$paused, $argv, $gate): void {
     if ($argv[5] !== 'pause' || $paused) {
         return;
     }
     $paused = true;
-    $read = [STDIN];
-    $write = $except = [];
-    if (stream_select($read, $write, $except, 10) !== 1 || trim((string) fgets(STDIN)) !== 'CONTINUE') {
-        throw new \RuntimeException('Test synchronization gate was not released.');
-    }
+    $gate();
 };
 $classify = static function (string $sql): ?array {
     if (! preg_match('/^(?:select\b.*?\bfrom|update|insert\s+into|delete\s+from)\s+`?(orders|payment_transactions|product_variants|shipments)`?\b/is', $sql, $match)) {
@@ -800,11 +760,11 @@ $classify = static function (string $sql): ?array {
 };
 $connection = \Illuminate\Support\Facades\DB::connection();
 $connection->statement('SET SESSION innodb_lock_wait_timeout = 10');
-$connection->beforeExecuting(static function ($sql) use ($classify, &$orderLocked, $argv, $pauseAt, $gate): void {
+$connection->beforeExecuting(static function ($sql) use ($classify, &$orderLocked, $argv, $pauseAt, $pause): void {
     if ($pauseAt === 'before-checkout-read' && $argv[2] === 'checkout' && preg_match('/^select\b.*?\bfrom\s+`?(?:orders|product_variants)`?\b/is', $sql)) {
         echo "BEFORE_CHECKOUT_READ\n";
         flush();
-        $gate();
+        $pause();
     }
     $entry = $classify($sql);
     if ($entry !== null && $entry['table'] === 'orders' && $entry['kind'] === 'lock') {
@@ -820,12 +780,12 @@ $connection->beforeExecuting(static function ($sql) use ($classify, &$orderLocke
         flush();
     }
 });
-\Illuminate\Support\Facades\DB::listen(static function ($query) use (&$trace, &$orderLocked, $classify, $pauseAt, $gate): void {
+\Illuminate\Support\Facades\DB::listen(static function ($query) use (&$trace, &$orderLocked, $classify, $pauseAt, $pause): void {
     if (in_array($pauseAt, ['before-checkout-read', 'stock-read'], true) && preg_match('/^select\b.*?\bfrom\s+`?product_variants`?\b/is', $query->sql)) {
         echo "STOCK_READ_COMPLETED\n";
         flush();
         if ($pauseAt === 'stock-read') {
-            $gate();
+            $pause();
         }
     }
     $entry = $classify($query->sql);
@@ -844,7 +804,7 @@ $connection->beforeExecuting(static function ($sql) use ($classify, &$orderLocke
         echo "STOCK_WRITTEN\n";
         flush();
         if ($pauseAt === 'stock') {
-            $gate();
+            $pause();
         }
     }
     if ($entry['table'] !== 'orders' || $entry['kind'] !== 'lock') {
@@ -854,7 +814,7 @@ $connection->beforeExecuting(static function ($sql) use ($classify, &$orderLocke
     echo "ORDER_LOCKED\n";
     flush();
     if ($pauseAt === 'order') {
-        $gate();
+        $pause();
     }
 });
 $payload = json_decode($argv[7], true, flags: JSON_THROW_ON_ERROR);
@@ -907,12 +867,7 @@ if (in_array($argv[2], ['initial-payment', 'create-shipment', 'submit-shipment']
 echo 'RESULT:'.json_encode(['status' => $status, 'body' => $body, 'trace' => $trace, 'http_count' => count(\Illuminate\Support\Facades\Http::recorded())], JSON_THROW_ON_ERROR)."\n";
 PHP;
 
-        $input = new InputStream;
-        $process = new Process([
-            PHP_BINARY,
-            '-r',
-            $script,
-            base_path(),
+        return $this->startRequestProcess($script, [
             $action,
             (string) ($options['order_id'] ?? $this->order->id),
             $this->token,
@@ -921,44 +876,6 @@ PHP;
             json_encode($payload, JSON_THROW_ON_ERROR),
             json_encode($options, JSON_THROW_ON_ERROR),
         ]);
-        $process->setInput($input);
-        $process->setTimeout(20);
-        $process->start();
-        $this->requests[spl_object_id($process)] = ['process' => $process, 'input' => $input];
-
-        return $process;
-    }
-
-    private function waitForMarker(Process $process, string $marker): void
-    {
-        // waitUntil only examines new output and can miss markers already buffered by Process.
-        do {
-            $process->checkTimeout();
-            $running = $process->isRunning();
-            $output = $process->getOutput();
-            if (str_contains($output, $marker)
-                || str_contains($output, 'RESULT:')
-                || str_contains($output, 'UNPROTECTED_WRITE')
-                || $process->getErrorOutput() !== ''
-                || ! $running) {
-                break;
-            }
-
-            usleep(1000);
-        } while (true);
-
-        $this->assertStringContainsString($marker, $process->getOutput(), "Request did not reach {$marker}; existing order flows must lock their order before related writes. Output: ".$process->getOutput().$process->getErrorOutput());
-        $this->assertTrue($process->isRunning(), 'The HTTP request must still be running at the synchronization point.');
-    }
-
-    private function response(Process $process): array
-    {
-        $this->requests[spl_object_id($process)]['input']->close();
-        $process->wait();
-        $this->assertTrue($process->isSuccessful(), $process->getErrorOutput().$process->getOutput());
-        $this->assertSame(1, preg_match('/^RESULT:(.+)$/m', $process->getOutput(), $matches), $process->getOutput());
-
-        return json_decode($matches[1], true, flags: JSON_THROW_ON_ERROR);
     }
 
     private function assertOrderFirstLocking(array $trace): void
