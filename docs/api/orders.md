@@ -1,5 +1,7 @@
 # 訂單 API
 
+付款、物流回呼與門市地圖端點見[訂單金流與物流整合 API](order-integrations.md)。
+
 ## 訂單列表
 
 ```http

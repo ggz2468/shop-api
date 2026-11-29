@@ -11,10 +11,13 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Laravel\Sanctum\Sanctum;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Support\LogsInMemberSession;
 use Tests\TestCase;
 
 class ShipmentStoreMapRequestControllerTest extends TestCase
 {
+    use LogsInMemberSession;
     use RefreshDatabase;
 
     protected function tearDown(): void
@@ -23,6 +26,82 @@ class ShipmentStoreMapRequestControllerTest extends TestCase
         Mockery::close();
 
         parent::tearDown();
+    }
+
+    /**
+     * 門市地圖：真實會員 Session 可讀取；寫入必須通過 CSRF 驗證。
+     */
+    public function test_store_map_routes_use_session_and_require_csrf_only_for_the_write(): void
+    {
+        config()->set('cache.default', 'array');
+        $this->configureStoreMap();
+        $member = Member::factory()->create();
+        $cookies = $this->loginMemberSession($member);
+        $this->flushHeaders()->withHeader('Origin', 'http://localhost');
+        $uri = '/api/shipment-store-map-requests';
+        $payload = ['store_type' => StoreType::FAMI->value];
+
+        $this->postJson($uri, $payload)->assertStatus(419);
+        $this->app['auth']->forgetGuards();
+        $this->withHeader('X-XSRF-TOKEN', 'invalid-xsrf-token')->postJson($uri, $payload)->assertStatus(419);
+        $this->assertDatabaseCount('shipment_store_map_requests', 0);
+
+        $this->app['auth']->forgetGuards();
+        $created = $this->withHeader('X-XSRF-TOKEN', $cookies['XSRF-TOKEN'])->postJson($uri, $payload)->assertCreated();
+        $token = $created->json('data.selection_token');
+        $this->assertDatabaseHas('shipment_store_map_requests', ['member_id' => $member->id, 'selection_token' => $token]);
+
+        $this->app['auth']->forgetGuards();
+        $this->flushHeaders()->withHeader('Origin', 'http://localhost')
+            ->getJson("{$uri}/{$token}")->assertOk()
+            ->assertJsonPath('data.selection_token', $token)
+            ->assertJsonPath('data.selected', false);
+        $this->assertSame(0, $member->tokens()->count());
+    }
+
+    /**
+     * 門市地圖：讀寫的小時額度分開計算，並按 IP 隔離。
+     */
+    #[DataProvider('hourlyLimitProvider')]
+    public function test_store_map_hourly_limit_is_isolated_by_ip_and_method(bool $write, int $minute, int $hour): void
+    {
+        config()->set('cache.default', 'array');
+        $this->configureStoreMap();
+        $start = Carbon::parse('2026-09-11 12:00:00');
+        $this->travelTo($start);
+        $member = Member::factory()->create();
+        Sanctum::actingAs($member);
+        $selection = $this->createShipmentStoreMapRequest(['member_id' => $member->id, 'expires_at' => null]);
+        $uri = '/api/shipment-store-map-requests';
+        $read = fn () => $this->getJson("{$uri}/{$selection->selection_token}");
+        $create = fn () => $this->postJson($uri, ['store_type' => StoreType::FAMI->value]);
+        [$request, $other] = $write ? [$create, $read] : [$read, $create];
+        $status = $write ? 201 : 200;
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.51']);
+
+        for ($count = 0; $count < $hour; $count++) {
+            $this->travelTo($start->copy()->addSeconds(intdiv($count, $minute) * 61));
+            $request()->assertStatus($status);
+        }
+
+        $this->travelTo($start->copy()->addSeconds((intdiv($hour - 1, $minute) + 1) * 61));
+        $request()->assertStatus(429)->assertHeader('Retry-After');
+        $other()->assertStatus($write ? 200 : 201);
+
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.52']);
+        $request()->assertStatus($status);
+
+        $this->travelTo($start->copy()->addSeconds(3601));
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.51']);
+        $request()->assertStatus($status);
+    }
+
+    public static function hourlyLimitProvider(): array
+    {
+        return [
+            'read' => [false, 60, 500],
+            'write' => [true, 10, 50],
+        ];
     }
 
     /**
@@ -185,13 +264,7 @@ class ShipmentStoreMapRequestControllerTest extends TestCase
     public function test_store_creates_request_with_real_service(): void
     {
         Carbon::setTestNow(Carbon::parse('2026-09-10 12:34:56'));
-        config()->set('services.shipment.default_provider', Provider::ECPAY_LOGISTICS->value);
-        config()->set('services.ecpay_logistics.merchant_id', '2000132');
-        config()->set('services.ecpay_logistics.hash_key', 'XBERn1YOvpM9nfZc');
-        config()->set('services.ecpay_logistics.hash_iv', 'h1ONHk4P4yqbl5LK');
-        config()->set('services.ecpay_logistics.store_map_action_url', 'https://logistics-stage.ecpay.com.tw/Express/map');
-        config()->set('services.ecpay_logistics.store_map_server_reply_url', 'http://localhost/api/shipment-store-map-callbacks/ecpay');
-        config()->set('services.ecpay_logistics.store_map_request_ttl_minutes', 30);
+        $this->configureStoreMap();
         $member = Member::factory()->create();
         Sanctum::actingAs($member);
 
@@ -226,6 +299,62 @@ class ShipmentStoreMapRequestControllerTest extends TestCase
             'merchant_trade_no' => $response->json('data.request_payload.MerchantTradeNo'),
             'selection_token' => $shipmentStoreMapRequest->selection_token,
         ]);
+    }
+
+    private function configureStoreMap(): void
+    {
+        config()->set('services.shipment.default_provider', Provider::ECPAY_LOGISTICS->value);
+        config()->set('services.ecpay_logistics.merchant_id', '2000132');
+        config()->set('services.ecpay_logistics.hash_key', 'XBERn1YOvpM9nfZc');
+        config()->set('services.ecpay_logistics.hash_iv', 'h1ONHk4P4yqbl5LK');
+        config()->set('services.ecpay_logistics.store_map_action_url', 'https://logistics-stage.ecpay.com.tw/Express/map');
+        config()->set('services.ecpay_logistics.store_map_server_reply_url', 'http://localhost/api/shipment-store-map-callbacks/ecpay');
+        config()->set('services.ecpay_logistics.store_map_request_ttl_minutes', 30);
+    }
+
+    /**
+     * 超商電子地圖：以建立回應的識別值完成回呼後，會員可查到同一份選店結果。
+     */
+    public function test_created_store_map_request_can_be_selected_and_read(): void
+    {
+        $this->configureStoreMap();
+        config()->set('services.ecpay_logistics.store_map_client_redirect_url', 'http://localhost/checkout');
+        $member = Member::factory()->create();
+        $token = $member->createToken('store-map-flow-test')->plainTextToken;
+        $headers = ['Authorization' => 'Bearer '.$token];
+
+        $created = $this->postJson('/api/shipment-store-map-requests', [
+            'store_type' => StoreType::FAMI->value,
+            'device' => 1,
+        ], $headers)->assertCreated();
+        $selectionToken = $created->json('data.selection_token');
+        $uri = "/api/shipment-store-map-requests/{$selectionToken}";
+
+        $this->getJson($uri, $headers)->assertOk()
+            ->assertJsonPath('data.selected', false)
+            ->assertJsonPath('data.store', null);
+
+        $this->post('/api/shipment-store-map-callbacks/ecpay', [
+            'MerchantID' => $created->json('data.request_payload.MerchantID'),
+            'MerchantTradeNo' => $created->json('data.request_payload.MerchantTradeNo'),
+            'LogisticsSubType' => $created->json('data.request_payload.LogisticsSubType'),
+            'ExtraData' => $created->json('data.request_payload.ExtraData'),
+            'CVSStoreID' => '001234',
+            'CVSStoreName' => '測試門市',
+            'CVSAddress' => '台北市中正區測試路1號',
+        ])->assertRedirect('http://localhost/checkout');
+
+        $this->getJson($uri, $headers)->assertOk()
+            ->assertJsonPath('data.selection_token', $selectionToken)
+            ->assertJsonPath('data.store_type', StoreType::FAMI->value)
+            ->assertJsonPath('data.selected', true)
+            ->assertJsonPath('data.store', [
+                'code' => '001234',
+                'name' => '測試門市',
+                'address' => '台北市中正區測試路1號',
+            ])
+            ->assertJsonPath('data.expires_at', $created->json('data.expires_at'))
+            ->assertJsonMissingPath('data.response_payload');
     }
 
     /**

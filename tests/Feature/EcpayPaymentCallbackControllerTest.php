@@ -11,7 +11,9 @@ use App\Gateways\Payments\EcpayPaymentGateway;
 use App\Models\Order;
 use App\Models\PaymentTransaction;
 use App\Services\EcpayPaymentCallbackService;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
 use Mockery;
@@ -20,6 +22,43 @@ use Tests\TestCase;
 class EcpayPaymentCallbackControllerTest extends TestCase
 {
     use RefreshDatabase;
+
+    /**
+     * 綠界付款回呼：更新交易後發生 SQL 錯誤時，不得留下部分付款結果。
+     */
+    public function test_failed_payment_callback_rolls_back_after_transaction_update(): void
+    {
+        $this->setEcpayConfig();
+        $payment = $this->createEcpayPaymentTransaction([
+            'merchant_trade_no' => 'PAY20260906ROLLBACK',
+            'amount' => 1000,
+        ]);
+        $order = $payment->order;
+        $paymentBefore = $payment->refresh()->getAttributes();
+        $orderBefore = $order->getAttributes();
+        $observedStatus = null;
+        $baseline = DB::transactionLevel();
+
+        DB::listen(static function (QueryExecuted $query) use ($payment, &$observedStatus): void {
+            if ($observedStatus !== null || ! preg_match('/^update [`"]?payment_transactions[`"]?\s/i', $query->sql)) {
+                return;
+            }
+
+            $observedStatus = $payment->fresh()->status;
+            $query->connection->statement('UPDATE orders SET payment_callback_test_missing_column = 1 WHERE id = ?', [$payment->order_id]);
+        });
+
+        $this->post('/api/payment-callbacks/ecpay', $this->signedCallbackPayload([
+            'MerchantTradeNo' => $payment->merchant_trade_no,
+            'RtnCode' => '10100073',
+            'RtnMsg' => 'Payment failed',
+        ]))->assertInternalServerError()->assertContent('0|Internal Server Error');
+
+        $this->assertSame(Status::FAILED->value, $observedStatus);
+        $this->assertSame($baseline, DB::transactionLevel());
+        $this->assertSame($paymentBefore, $payment->refresh()->getAttributes());
+        $this->assertSame($orderBefore, $order->refresh()->getAttributes());
+    }
 
     /**
      * 綠界付款回呼：真實成功 callback 應更新付款交易與訂單付款狀態。
@@ -637,6 +676,33 @@ class EcpayPaymentCallbackControllerTest extends TestCase
         }
 
         $this->post('/api/payment-callbacks/ecpay', $secondPayload)->assertOk();
+    }
+
+    /**
+     * 綠界付款回呼：同一 IP 的總量限制跨特店交易編號計算。
+     */
+    public function test_callback_enforces_the_ip_limit_across_merchant_trade_numbers(): void
+    {
+        config()->set('cache.default', 'array');
+        $this->freezeTime();
+        $service = Mockery::mock(EcpayPaymentCallbackService::class);
+        $service->shouldReceive('handle')->times(301)->andReturn([
+            'status' => 200,
+            'content' => '1|OK',
+        ]);
+        $this->app->instance(EcpayPaymentCallbackService::class, $service);
+        $uri = '/api/payment-callbacks/ecpay';
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.61']);
+
+        for ($number = 1; $number <= 300; $number++) {
+            $this->post($uri, $this->validCallbackPayload([
+                'MerchantTradeNo' => sprintf('PAY20260906%04d', $number),
+            ]))->assertOk();
+        }
+
+        $payload = $this->validCallbackPayload(['MerchantTradeNo' => 'PAY202609060301']);
+        $this->post($uri, $payload)->assertTooManyRequests()->assertHeader('Retry-After');
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.62'])->post($uri, $payload)->assertOk();
     }
 
     /**

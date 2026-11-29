@@ -101,6 +101,31 @@ class EcpayShipmentCallbackControllerTest extends TestCase
     }
 
     /**
+     * 綠界物流回呼：送達後才收到配送通知不得使訂單或物流倒退。
+     */
+    public function test_callback_acknowledges_late_shipped_notification_without_regressing_delivery(): void
+    {
+        $this->setEcpayLogisticsConfig();
+        $shipment = $this->createEcpayShipment([
+            'status' => ShipmentStatus::DELIVERED->value,
+            'shipped_at' => now()->subHour(),
+            'delivered_at' => now(),
+        ], ['status' => OrderStatus::DELIVERED->value]);
+        $order = $shipment->order;
+        $before = $shipment->refresh()->getAttributes();
+        $orderBefore = $order->getAttributes();
+
+        $this->post('/api/shipment-callbacks/ecpay', $this->signedCallbackPayload([
+            'MerchantTradeNo' => $order->number,
+            'AllPayLogisticsID' => $shipment->tracking_number,
+            'LogisticsStatus' => '300',
+        ]))->assertOk()->assertContent('1|OK');
+
+        $this->assertSame($before, $shipment->refresh()->getAttributes());
+        $this->assertSame($orderBefore, $order->refresh()->getAttributes());
+    }
+
+    /**
      * 綠界物流回呼：物流失敗狀態沒有貨態轉移時應確認但不更新物流單。
      */
     public function test_callback_acknowledges_failed_payload_without_updating_shipment_state(): void

@@ -7,14 +7,20 @@ use App\Enums\ShipmentStoreMapRequest\StoreType;
 use App\Models\Member;
 use App\Models\ShipmentStoreMapRequest;
 use App\Services\EcpayShipmentStoreMapCallbackService;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\Process\Process;
+use Tests\Support\RunsConcurrentRequests;
 use Tests\TestCase;
 
 class EcpayShipmentStoreMapCallbackControllerTest extends TestCase
 {
     use RefreshDatabase;
+    use RunsConcurrentRequests;
 
     protected function tearDown(): void
     {
@@ -56,6 +62,174 @@ class EcpayShipmentStoreMapCallbackControllerTest extends TestCase
         $this->assertSame('991182', $shipmentStoreMapRequest->response_payload['CVSStoreID']);
         $this->assertSame('STORE_MAP_SELECTION_TOKEN_001', $shipmentStoreMapRequest->response_payload['ExtraData']);
         $this->assertArrayNotHasKey('CheckMacValue', $shipmentStoreMapRequest->response_payload);
+    }
+
+    /**
+     * 綠界電子地圖回呼：相同結果重送或同 token 改送另一家門市時均不覆寫。
+     */
+    #[DataProvider('repeatedStoreSelectionProvider')]
+    public function test_callback_does_not_replace_the_first_selection(array $overrides): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-09-11 12:00:00'));
+        $this->setEcpayLogisticsConfig();
+        $selection = $this->createShipmentStoreMapRequest();
+        $payload = $this->validStoreMapCallbackPayload([
+            'MerchantTradeNo' => $selection->merchant_trade_no,
+            'ExtraData' => $selection->selection_token,
+        ]);
+        $uri = '/api/shipment-store-map-callbacks/ecpay';
+
+        $this->post($uri, $payload)->assertRedirect('http://localhost/checkout');
+        $original = $selection->refresh()->getAttributes();
+        $this->assertSame('991182', $selection->selected_store_code);
+        $this->travel(1)->seconds();
+
+        $this->post($uri, array_replace($payload, $overrides))->assertRedirect('http://localhost/checkout');
+
+        $this->assertSame($original, $selection->refresh()->getAttributes());
+    }
+
+    public static function repeatedStoreSelectionProvider(): array
+    {
+        return [
+            'same store' => [[]],
+            'different store' => [[
+                'CVSStoreID' => '001234',
+                'CVSStoreName' => '另一間門市',
+                'CVSAddress' => '台北市中正區測試路2號',
+            ]],
+        ];
+    }
+
+    /**
+     * 綠界電子地圖回呼：即使先查到空白狀態，也不得覆寫查詢後已寫入的結果。
+     */
+    public function test_callback_preserves_a_selection_written_between_its_read_and_update(): void
+    {
+        $this->setEcpayLogisticsConfig();
+        $selection = $this->createShipmentStoreMapRequest();
+        $winnerPayload = $this->validStoreMapCallbackPayload([
+            'MerchantTradeNo' => $selection->merchant_trade_no,
+            'ExtraData' => $selection->selection_token,
+        ]);
+        $winnerStored = false;
+
+        DB::listen(static function (QueryExecuted $query) use ($selection, $winnerPayload, &$winnerStored): void {
+            if ($winnerStored || ! preg_match('/^select\b.*\bfrom\s+[`"]?shipment_store_map_requests\b/i', $query->sql)) {
+                return;
+            }
+
+            $winnerStored = true;
+            $selection->update([
+                'selected_store_code' => $winnerPayload['CVSStoreID'],
+                'selected_store_name' => $winnerPayload['CVSStoreName'],
+                'selected_store_address' => $winnerPayload['CVSAddress'],
+                'response_payload' => $winnerPayload,
+            ]);
+        });
+
+        $this->post('/api/shipment-store-map-callbacks/ecpay', array_replace($winnerPayload, [
+            'CVSStoreID' => '001234',
+            'CVSStoreName' => '另一間門市',
+            'CVSAddress' => '台北市中正區測試路2號',
+        ]))->assertRedirect('http://localhost/checkout');
+
+        $this->assertTrue($winnerStored);
+        $selection->refresh();
+        $this->assertSame($winnerPayload['CVSStoreID'], $selection->selected_store_code);
+        $this->assertSame($winnerPayload['CVSStoreName'], $selection->selected_store_name);
+        $this->assertSame($winnerPayload['CVSAddress'], $selection->selected_store_address);
+        $this->assertEquals($winnerPayload, $selection->response_payload);
+    }
+
+    /**
+     * 綠界電子地圖回呼：兩個 MySQL 連線競爭相同 token 時，等待方不得覆寫。
+     */
+    public function test_concurrent_callback_waits_and_preserves_the_committed_selection(): void
+    {
+        $name = 'store_map_callback_concurrency';
+        $this->assertSame('mysql', DB::connection()->getDriverName());
+        config()->set("database.connections.{$name}", config('database.connections.'.config('database.default')));
+        $connection = DB::connection($name);
+
+        try {
+            $member = Member::factory()->connection($name)->create();
+            $selection = ShipmentStoreMapRequest::on($name)->create([
+                'member_id' => $member->id,
+                'provider' => Provider::ECPAY_LOGISTICS->value,
+                'store_type' => StoreType::UNIMART->value,
+                'merchant_trade_no' => 'SMR20260911RACE01',
+                'selection_token' => 'STORE_MAP_SELECTION_RACE',
+                'expires_at' => now()->addMinutes(30),
+            ]);
+            $winner = $this->validStoreMapCallbackPayload([
+                'MerchantTradeNo' => $selection->merchant_trade_no,
+                'ExtraData' => $selection->selection_token,
+            ]);
+            $first = $this->startStoreMapCallback($winner, true);
+            $this->waitForMarker($first, 'BEFORE_COMMIT');
+            $this->assertNull($selection->refresh()->selected_store_code);
+
+            $second = $this->startStoreMapCallback(array_replace($winner, [
+                'CVSStoreID' => '001234',
+                'CVSStoreName' => '另一間門市',
+                'CVSAddress' => '台北市中正區測試路2號',
+            ]), false);
+            $this->waitForMarker($second, 'BEFORE_UPDATE');
+            $this->assertSame(1, preg_match('/^CONNECTION_ID:(\d+)$/m', $second->getOutput(), $matches));
+            $deadline = hrtime(true) + 5_000_000_000;
+
+            do {
+                $query = $connection->table('information_schema.PROCESSLIST')
+                    ->where('ID', (int) $matches[1])
+                    ->value('INFO');
+                $waiting = is_string($query) && str_starts_with(strtolower($query), 'update `shipment_store_map_requests`');
+                if ($waiting) {
+                    break;
+                }
+
+                usleep(10000);
+            } while ($second->isRunning() && hrtime(true) < $deadline);
+
+            $this->assertTrue($waiting, 'MySQL must receive the competing UPDATE before the first callback commits.');
+            $this->assertStringNotContainsString('RESULT:', $second->getOutput());
+            $this->continueRequest($first);
+
+            $expected = ['status' => 302, 'location' => 'http://localhost/checkout'];
+            $this->assertSame($expected, $this->response($first));
+            $this->assertSame($expected, $this->response($second));
+            $selection->refresh();
+            $this->assertSame($winner['CVSStoreID'], $selection->selected_store_code);
+            $this->assertSame($winner['CVSStoreName'], $selection->selected_store_name);
+            $this->assertSame($winner['CVSAddress'], $selection->selected_store_address);
+            $this->assertEquals($winner, $selection->response_payload);
+        } finally {
+            $this->stopRequestProcesses();
+            if (isset($selection)) {
+                $selection->delete();
+            }
+            if (isset($member)) {
+                $member->forceDelete();
+            }
+            DB::purge($name);
+        }
+    }
+
+    /**
+     * 綠界電子地圖回呼：部分保存的歷史門市資料不得當成空白請求覆寫。
+     */
+    public function test_callback_does_not_overwrite_an_incomplete_selection(): void
+    {
+        $this->setEcpayLogisticsConfig();
+        $selection = $this->createShipmentStoreMapRequest(['selected_store_code' => '005678']);
+        $original = $selection->refresh()->getAttributes();
+
+        $this->post('/api/shipment-store-map-callbacks/ecpay', $this->validStoreMapCallbackPayload([
+            'MerchantTradeNo' => $selection->merchant_trade_no,
+            'ExtraData' => $selection->selection_token,
+        ]))->assertInternalServerError()->assertContent('0|Internal Server Error');
+
+        $this->assertSame($original, $selection->refresh()->getAttributes());
     }
 
     /**
@@ -333,6 +507,33 @@ class EcpayShipmentStoreMapCallbackControllerTest extends TestCase
     }
 
     /**
+     * 綠界電子地圖回呼：同一 IP 的總量限制跨選店識別碼計算。
+     */
+    public function test_callback_enforces_the_ip_limit_across_selection_tokens(): void
+    {
+        config()->set('cache.default', 'array');
+        $this->freezeTime();
+        $service = Mockery::mock(EcpayShipmentStoreMapCallbackService::class);
+        $service->shouldReceive('handle')->times(301)->andReturn([
+            'status' => 302,
+            'redirect_url' => 'http://localhost/checkout',
+        ]);
+        $this->app->instance(EcpayShipmentStoreMapCallbackService::class, $service);
+        $uri = '/api/shipment-store-map-callbacks/ecpay';
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.61']);
+
+        for ($number = 1; $number <= 300; $number++) {
+            $this->post($uri, $this->validStoreMapCallbackPayload([
+                'ExtraData' => sprintf('STORE_MAP_RATE_LIMIT_TOKEN_%03d', $number),
+            ]))->assertRedirect('http://localhost/checkout');
+        }
+
+        $payload = $this->validStoreMapCallbackPayload(['ExtraData' => 'STORE_MAP_RATE_LIMIT_TOKEN_301']);
+        $this->post($uri, $payload)->assertTooManyRequests()->assertHeader('Retry-After');
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.62'])->post($uri, $payload)->assertRedirect('http://localhost/checkout');
+    }
+
+    /**
      * 綠界電子地圖回呼：缺少選店識別碼時會退回以 IP 套用 RateLimiter。
      */
     public function test_callback_without_extra_data_is_rate_limited_by_ip(): void
@@ -403,5 +604,55 @@ class EcpayShipmentStoreMapCallbackControllerTest extends TestCase
     {
         config()->set('services.ecpay_logistics.merchant_id', '2000132');
         config()->set('services.ecpay_logistics.store_map_client_redirect_url', 'http://localhost/checkout');
+    }
+
+    private function startStoreMapCallback(array $payload, bool $pauseBeforeCommit): Process
+    {
+        $script = self::requestGateScript().<<<'PHP'
+require $argv[1].'/vendor/autoload.php';
+$app = require $argv[1].'/bootstrap/app.php';
+$kernel = $app->make(\Illuminate\Contracts\Http\Kernel::class);
+$kernel->bootstrap();
+$payload = json_decode($argv[2], true, flags: JSON_THROW_ON_ERROR);
+config()->set([
+    'cache.default' => 'array',
+    'services.ecpay_logistics.merchant_id' => $payload['MerchantID'],
+    'services.ecpay_logistics.store_map_client_redirect_url' => 'http://localhost/checkout',
+]);
+$connection = \Illuminate\Support\Facades\DB::connection();
+$connection->statement('SET SESSION innodb_lock_wait_timeout = 10');
+echo 'CONNECTION_ID:'.$connection->scalar('SELECT CONNECTION_ID()')."\n";
+flush();
+$connection->beforeExecuting(static function ($sql): void {
+    if (str_starts_with(strtolower($sql), 'update `shipment_store_map_requests`')) {
+        echo "BEFORE_UPDATE\n";
+        flush();
+    }
+});
+$request = \Illuminate\Http\Request::create('/api/shipment-store-map-callbacks/ecpay', 'POST', $payload);
+if ($argv[3] === 'pause') {
+    $connection->beginTransaction();
+}
+$response = $kernel->handle($request);
+if ($argv[3] === 'pause') {
+    if ($response->getStatusCode() !== 302) {
+        throw new \RuntimeException('First callback did not reach the successful write: '.$response->getContent());
+    }
+    echo "BEFORE_COMMIT\n";
+    flush();
+    $gate();
+    $connection->commit();
+}
+$kernel->terminate($request, $response);
+echo 'RESULT:'.json_encode([
+    'status' => $response->getStatusCode(),
+    'location' => $response->headers->get('Location'),
+], JSON_THROW_ON_ERROR)."\n";
+PHP;
+
+        return $this->startRequestProcess($script, [
+            json_encode($payload, JSON_THROW_ON_ERROR),
+            $pauseBeforeCommit ? 'pause' : 'continue',
+        ]);
     }
 }

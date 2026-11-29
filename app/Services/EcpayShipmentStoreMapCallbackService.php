@@ -75,12 +75,17 @@ class EcpayShipmentStoreMapCallbackService
                 throw new RuntimeException('0|LogisticsSubType mismatch', 400);
             }
 
-            $this->shipmentStoreMapRequestRepository->update(['id', $shipmentStoreMapRequest->id], [
-                'response_payload' => $payload,
-                'selected_store_code' => $payload['CVSStoreID'],
-                'selected_store_name' => $payload['CVSStoreName'],
-                'selected_store_address' => $payload['CVSAddress'],
-            ]);
+            if ($this->shipmentStoreMapRequestRepository->updateStoreSelectionIfUnselected($shipmentStoreMapRequest->id, $payload) === 0) {
+                $current = $this->shipmentStoreMapRequestRepository->first(['id', $shipmentStoreMapRequest->id]);
+
+                if (! $current instanceof ShipmentStoreMapRequest) {
+                    throw new RuntimeException('0|Shipment store map request not found', 404);
+                }
+
+                if ($current->selected_store_code === null || $current->selected_store_name === null || $current->selected_store_address === null) {
+                    throw new RuntimeException('Shipment store map request has an incomplete store selection.');
+                }
+            }
 
             return [
                 'status' => 302,
