@@ -27,7 +27,6 @@ class OrderController extends Controller
      */
     public function index(Request $request): AnonymousResourceCollection
     {
-        // 資料格式驗證
         $validated = $request->validate([
             'row_counts_per_page' => 'integer|min:1|max:30|nullable',
             'page' => 'integer|min:1|nullable',
@@ -52,6 +51,9 @@ class OrderController extends Controller
         return new OrderDetailResource($order);
     }
 
+    /**
+     * 取消訂單
+     */
     public function cancel(Request $request, Order $order): JsonResponse
     {
         $result = $this->orderService->cancelOrder((int) $request->user()->id, (int) $order->id);
