@@ -8,9 +8,12 @@ use App\Models\ProductVariant;
 use App\Repositories\ProductVariantRepository;
 use App\Services\CartService;
 use App\Stores\CartStore;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\CacheManager;
 use Illuminate\Support\Collection;
 use Mockery;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
 use RuntimeException;
 
 class CartServiceTest extends TestCase
@@ -414,9 +417,15 @@ class CartServiceTest extends TestCase
 
     private function makeService(CartStore $cartStore, ?ProductVariantRepository $productVariantRepository = null): CartService
     {
+        $store = new ArrayStore;
+        $cache = Mockery::mock(CacheManager::class);
+        $cache->allows('lock')->andReturnUsing($store->lock(...));
+
         return new CartService(
             $cartStore,
             $productVariantRepository ?? Mockery::mock(ProductVariantRepository::class),
+            $cache,
+            new NullLogger,
         );
     }
 

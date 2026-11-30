@@ -176,6 +176,59 @@ class OrderCreationConcurrencyTest extends TestCase
         $this->assertSame($loserCart, app(CartStore::class)->getItems($this->members[1]->id));
     }
 
+    #[DataProvider('cartWriteRaceProvider')]
+    public function test_cart_writes_wait_for_the_same_members_cart_snapshot(string $operation, int $status, ?int $quantity): void
+    {
+        $member = $this->members[0];
+        $variant = $this->variants[0];
+        $item = ['product_variant_id' => $variant->id, 'quantity' => 2];
+        $first = $this->startCheckout($member, 'unused', true, ['POST', '/api/cart/items', $item]);
+        $this->waitForMarker($first, 'CART_READ');
+        $request = match ($operation) {
+            'add' => ['POST', '/api/cart/items', $item],
+            'update' => ['PATCH', "/api/cart/items/{$variant->id}", ['quantity' => $quantity]],
+            'remove' => ['DELETE', "/api/cart/items/{$variant->id}", []],
+            'clear' => ['DELETE', '/api/cart/items', []],
+        };
+        $second = $this->startCheckout($member, 'unused', cartRequest: $request);
+        $this->waitForMarker($second, 'CHECKOUT_LOCK_BUSY');
+        $this->requests[spl_object_id($first)]['input']->write("CONTINUE\n");
+
+        $this->assertSame(201, $this->response($first)['status']);
+        $this->assertSame($status, $this->response($second)['status']);
+        $this->assertSame($quantity === null ? [] : [array_replace($item, ['quantity' => $quantity])], app(CartStore::class)->getItems($member->id));
+    }
+
+    public static function cartWriteRaceProvider(): array
+    {
+        return [
+            'add after add' => ['add', 201, 4],
+            'update after add' => ['update', 200, 5],
+            'remove after add' => ['remove', 200, null],
+            'clear after add' => ['clear', 200, null],
+        ];
+    }
+
+    public function test_add_waits_for_checkout_and_survives_its_cart_clear(): void
+    {
+        [$ordered, $added] = $this->variants;
+        $member = $this->members[0];
+        $this->assertNotFalse(app(CartStore::class)->storeItem($member->id, $ordered->id, 2));
+        $first = $this->startCheckout($member, 'checkout-before-cart-add', true);
+        $this->waitForMarker($first, 'STOCK_WRITTEN');
+        $item = ['product_variant_id' => $added->id, 'quantity' => 3];
+        $second = $this->startCheckout($member, 'unused', cartRequest: ['POST', '/api/cart/items', $item]);
+        $this->waitForMarker($second, 'CHECKOUT_LOCK_BUSY');
+        $this->requests[spl_object_id($first)]['input']->write("CONTINUE\n");
+
+        $this->assertSame(201, $this->response($first)['status']);
+        $this->assertSame(201, $this->response($second)['status']);
+        $this->assertSingleCheckout($member, 1, 2);
+        $this->assertSame($ordered->id, $member->orders()->sole()->orderDetails()->sole()->product_variant_id);
+        $this->assertSame(7, $added->refresh()->stock_quantity);
+        $this->assertSame([$item], app(CartStore::class)->getItems($member->id));
+    }
+
     private function assertSingleCheckout(Member $member, int $details, int $quantity): void
     {
         $order = $member->orders()->sole();
@@ -186,7 +239,7 @@ class OrderCreationConcurrencyTest extends TestCase
         $this->assertSame(0, $order->shipments()->count());
     }
 
-    private function startCheckout(Member $member, string $key, bool $pause = false): Process
+    private function startCheckout(Member $member, string $key, bool $pause = false, ?array $cartRequest = null): Process
     {
         $script = <<<'PHP'
 require $argv[1].'/vendor/autoload.php';
@@ -196,9 +249,33 @@ $kernel->bootstrap();
 config()->set(json_decode($argv[2], true, flags: JSON_THROW_ON_ERROR));
 \Illuminate\Support\Facades\Notification::fake();
 \Illuminate\Support\Facades\Http::preventStrayRequests();
+$cartRequest = json_decode($argv[6], true, flags: JSON_THROW_ON_ERROR);
+$gate = static function (): void {
+    $read = [STDIN];
+    $write = $except = [];
+    if (stream_select($read, $write, $except, 10) !== 1 || trim((string) fgets(STDIN)) !== 'CONTINUE') {
+        throw new \RuntimeException('Request synchronization gate was not released.');
+    }
+};
 // Observe real file-backed cache locks without replacing their acquisition or release behavior.
-app('cache')->extend('observed-file', function ($app, $config) {
+app('cache')->extend('observed-file', function ($app, $config) use ($gate, $cartRequest, $argv) {
     $store = new class($app['files'], $config['path']) extends \Illuminate\Cache\FileStore {
+        public ?\Closure $afterCartRead = null;
+
+        public function get($key)
+        {
+            $value = parent::get($key);
+            if ($this->afterCartRead !== null && preg_match('/^cart:member:\d+:items$/', $key)) {
+                $gate = $this->afterCartRead;
+                $this->afterCartRead = null;
+                echo "CART_READ\n";
+                flush();
+                $gate();
+            }
+
+            return $value;
+        }
+
         public function lock($name, $seconds = 0, $owner = null)
         {
             return new class($this, "file-store-lock:{$name}", $seconds, $owner) extends \Illuminate\Cache\FileLock {
@@ -212,6 +289,9 @@ app('cache')->extend('observed-file', function ($app, $config) {
             };
         }
     };
+    if ($cartRequest !== null && $argv[5] === 'pause') {
+        $store->afterCartRead = $gate;
+    }
     return new \Illuminate\Cache\Repository($store);
 });
 $stockWrites = [];
@@ -227,7 +307,7 @@ $paused = false;
         flush();
     }
 });
-\Illuminate\Support\Facades\DB::listen(static function ($query) use (&$stockWrites, &$paused, $argv): void {
+\Illuminate\Support\Facades\DB::listen(static function ($query) use (&$stockWrites, &$paused, $argv, $gate): void {
     if (! preg_match('/^update `product_variants` /i', $query->sql)) {
         return;
     }
@@ -243,21 +323,19 @@ $paused = false;
     flush();
     if ($argv[5] === 'pause' && ! $paused) {
         $paused = true;
-        $read = [STDIN];
-        $write = $except = [];
-        if (stream_select($read, $write, $except, 10) !== 1 || trim((string) fgets(STDIN)) !== 'CONTINUE') {
-            throw new \RuntimeException('Checkout synchronization gate was not released.');
-        }
+        $gate();
     }
 });
-$request = \Illuminate\Http\Request::create('/api/orders', 'POST', [
+$checkoutPayload = [
     'payment_method' => \App\Enums\Order\PaymentMethod::CREDIT_CARD->value,
     'shipping_method' => \App\Enums\Order\ShippingMethod::HOME_DELIVERY->value,
     'recipient_name' => 'Checkout Member',
     'recipient_phone' => '0912345678',
     'recipient_zip_code' => '100',
     'recipient_address' => 'Test checkout address',
-], [], [], [
+];
+[$method, $uri, $payload] = $cartRequest ?? ['POST', '/api/orders', $checkoutPayload];
+$request = \Illuminate\Http\Request::create($uri, $method, $payload, [], [], [
     'HTTP_ACCEPT' => 'application/json',
     'HTTP_AUTHORIZATION' => 'Bearer '.$argv[3],
     'HTTP_IDEMPOTENCY_KEY' => $argv[4],
@@ -290,7 +368,7 @@ PHP;
             PHP_BINARY, '-r', $script, base_path(),
             json_encode($config, JSON_THROW_ON_ERROR),
             $member->createToken('checkout-concurrency')->plainTextToken,
-            $key, $pause ? 'pause' : 'continue',
+            $key, $pause ? 'pause' : 'continue', json_encode($cartRequest, JSON_THROW_ON_ERROR),
         ]);
         $process->setInput($input);
         $process->setTimeout(20);

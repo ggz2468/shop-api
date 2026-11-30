@@ -4,25 +4,20 @@ namespace App\Http\Controllers;
 
 use App\Models\ProductVariant;
 use App\Services\CartService;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class CartController extends Controller
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
         private CartService $cartService,
     ) {}
 
     /**
      * 取得購物車內容
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function show(Request $request)
+    public function show(Request $request): JsonResponse
     {
         $items = $this->cartService->getCartItems($request->user()->id);
 
@@ -36,14 +31,12 @@ class CartController extends Controller
 
     /**
      * 將產品加入購物車
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function storeItem(Request $request)
+    public function storeItem(Request $request): JsonResponse
     {
         // 資料格式驗證
         $validated = $request->validate([
-            'product_variant_id' => ['required', 'integer', 'exists:product_variants,id'],
+            'product_variant_id' => ['required', 'integer', Rule::exists('product_variants', 'id')->withoutTrashed()],
             'quantity' => ['required', 'integer', 'min:1'],
         ]);
 
@@ -57,10 +50,8 @@ class CartController extends Controller
 
     /**
      * 更新購物車中指定產品的數量
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function updateItem(Request $request, ProductVariant $productVariant)
+    public function updateItem(Request $request, ProductVariant $productVariant): JsonResponse
     {
         // 資料格式驗證
         $validated = $request->validate([
@@ -77,12 +68,13 @@ class CartController extends Controller
 
     /**
      * 刪除購物車中指定的產品
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function destroyItem(Request $request, ProductVariant $productVariant)
+    public function destroyItem(Request $request, string $productVariantId): JsonResponse
     {
-        $result = $this->cartService->destroyCartItem($request->user()->id, $productVariant->id);
+        $productVariantId = filter_var(ltrim($productVariantId, '0'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        abort_if($productVariantId === false, 404);
+
+        $result = $this->cartService->destroyCartItem($request->user()->id, (int) $productVariantId);
 
         return response()->json([
             'message' => $result['message'],
@@ -92,10 +84,8 @@ class CartController extends Controller
 
     /**
      * 清空購物車
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function clear(Request $request)
+    public function clear(Request $request): JsonResponse
     {
         $result = $this->cartService->clearCart($request->user()->id);
 

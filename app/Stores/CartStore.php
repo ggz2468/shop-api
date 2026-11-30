@@ -12,23 +12,14 @@ class CartStore
 {
     /**
      * 購物車 cache key 前綴字串
-     *
-     * @var string
      */
     private const string CACHE_KEY_PREFIX = 'cart:member:';
 
     /**
      * 購物車 cache 有效天數
-     *
-     * @var int
      */
     private const int CACHE_TTL_DAYS = 7;
 
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
         private CacheRepository $cache,
         private LoggerInterface $logger,
@@ -37,7 +28,7 @@ class CartStore
     /**
      * 取得會員購物車內容
      *
-     * @return array<int, array<string, mixed>>
+     * @return array<int, array{product_variant_id: int, quantity: int}>
      */
     public function getItems(int $memberId): array
     {
@@ -49,7 +40,7 @@ class CartStore
     /**
      * 將產品加入會員購物車
      *
-     * @return array<string, mixed>|false
+     * @return array{product_variant_id: int, quantity: int}|false
      */
     public function storeItem(int $memberId, int $productVariantId, int $quantity): array|false
     {
@@ -102,7 +93,7 @@ class CartStore
     /**
      * 更新會員購物車中指定產品的數量
      *
-     * @return array<string, mixed>|false|null
+     * @return array{product_variant_id: int, quantity: int}|false|null
      */
     public function updateItem(int $memberId, int $productVariantId, int $quantity): array|false|null
     {
@@ -149,7 +140,7 @@ class CartStore
     /**
      * 刪除會員購物車中指定的產品
      *
-     * @return array<string, mixed>|false|null
+     * @return array{product_variant_id: int}|false|null
      */
     public function destroyItem(int $memberId, int $productVariantId): array|false|null
     {
@@ -193,8 +184,6 @@ class CartStore
 
     /**
      * 清空會員購物車
-     *
-     * @throws \RuntimeException
      */
     public function clearCart(int $memberId): void
     {

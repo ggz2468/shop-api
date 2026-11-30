@@ -5,15 +5,93 @@ namespace Tests\Feature;
 use App\Models\Member;
 use App\Models\ProductVariant;
 use App\Services\CartService;
+use App\Stores\CartStore;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Laravel\Sanctum\Sanctum;
 use Mockery;
+use Tests\Support\LogsInMemberSession;
 use Tests\TestCase;
 
 class CartControllerTest extends TestCase
 {
+    use LogsInMemberSession;
     use RefreshDatabase;
+
+    public function test_cart_session_can_read_without_csrf_but_requires_valid_csrf_to_add_items(): void
+    {
+        config()->set('cache.default', 'array');
+        $member = Member::factory()->create();
+        $variant = ProductVariant::factory()->create();
+        $cookies = $this->loginMemberSession($member);
+        $this->flushHeaders()->withHeader('Origin', 'http://localhost');
+        $item = ['product_variant_id' => $variant->id, 'quantity' => 2];
+        $cartStore = app(CartStore::class);
+
+        $this->postJson('/api/cart/items', $item)->assertStatus(419);
+        $this->assertSame([], $cartStore->getItems($member->id));
+
+        $this->app['auth']->forgetGuards();
+        $this->withHeader('X-XSRF-TOKEN', 'invalid-xsrf-token')
+            ->postJson('/api/cart/items', $item)->assertStatus(419);
+        $this->assertSame([], $cartStore->getItems($member->id));
+
+        $this->app['auth']->forgetGuards();
+        $this->withHeader('X-XSRF-TOKEN', $cookies['XSRF-TOKEN'])
+            ->postJson('/api/cart/items', $item)->assertCreated()
+            ->assertJsonPath('data', $item);
+
+        $this->app['auth']->forgetGuards();
+        $this->flushHeaders()->withHeader('Origin', 'http://localhost')
+            ->getJson('/api/cart')->assertOk()
+            ->assertJsonCount(1, 'data.items')
+            ->assertJsonFragment($item)
+            ->assertJsonPath('data.total_quantity', 2);
+    }
+
+    public function test_cart_hourly_limit_is_shared_across_methods_and_isolated_by_ip(): void
+    {
+        config()->set('cache.default', 'array');
+        $start = now()->startOfSecond();
+        $member = Member::factory()->create();
+        Sanctum::actingAs($member);
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.71']);
+
+        for ($count = 0; $count < 500; $count++) {
+            $this->travelTo($start->copy()->addSeconds(intdiv($count, 60) * 61));
+            $this->getJson('/api/cart')->assertOk();
+        }
+
+        $this->travelTo($start->copy()->addSeconds(9 * 61));
+        $this->deleteJson('/api/cart/items')->assertTooManyRequests()->assertHeader('Retry-After');
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.72'])
+            ->deleteJson('/api/cart/items')->assertOk();
+
+        $this->travelTo($start->copy()->addSeconds(3601));
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.71'])->getJson('/api/cart')->assertOk();
+    }
+
+    public function test_cart_write_times_out_without_mutation_while_reads_remain_available(): void
+    {
+        config()->set('cache.default', 'array');
+        $member = Member::factory()->create();
+        $variant = ProductVariant::factory()->create();
+        Sanctum::actingAs($member);
+        $lock = Cache::lock("checkout:member:{$member->id}", 10);
+        $this->assertTrue($lock->get());
+
+        try {
+            $this->getJson('/api/cart')->assertOk()->assertJsonPath('data.total_quantity', 0);
+            $this->postJson('/api/cart/items', ['product_variant_id' => $variant->id, 'quantity' => 2])
+                ->assertStatus(503)
+                ->assertExactJson(['message' => '產品加入會員購物車失敗，請稍後再試。', 'data' => []]);
+            $this->getJson('/api/cart')->assertOk()->assertJsonPath('data.items', []);
+        } finally {
+            $lock->release();
+        }
+
+        $this->postJson('/api/cart/items', ['product_variant_id' => $variant->id, 'quantity' => 2])->assertCreated();
+    }
 
     /**
      * 購物車路由: 非數字規格 ID 在驗證身分前回傳 404，且不得觸發購物車修改。
@@ -916,22 +994,52 @@ class CartControllerTest extends TestCase
         $response->assertStatus(401);
     }
 
-    /**
-     * 刪除購物車中指定的產品: 刪除產品時路由中的產品必須存在。
-     */
-    public function test_destroy_returns_404_when_product_does_not_exist(): void
+    public function test_soft_deleted_variant_cannot_be_added_or_updated_but_can_be_removed(): void
     {
         $member = Member::factory()->create();
+        $variant = ProductVariant::factory()->create();
+        $otherVariant = ProductVariant::factory()->create();
         Sanctum::actingAs($member);
 
-        $cartService = Mockery::mock(CartService::class);
-        $cartService->shouldReceive('destroyCartItem')->never();
+        $item = ['product_variant_id' => $variant->id, 'quantity' => 2];
+        $otherItem = ['product_variant_id' => $otherVariant->id, 'quantity' => 3];
+        $this->postJson('/api/cart/items', $item)->assertCreated();
+        $this->postJson('/api/cart/items', $otherItem)->assertCreated();
+        $variant->delete();
 
-        $this->app->instance(CartService::class, $cartService);
+        $this->postJson('/api/cart/items', $item)->assertUnprocessable()
+            ->assertJsonValidationErrors('product_variant_id');
+        $this->patchJson("/api/cart/items/{$variant->id}", ['quantity' => 5])->assertNotFound();
+        $this->getJson('/api/cart')->assertOk()
+            ->assertJsonCount(2, 'data.items')
+            ->assertJsonFragment($item + ['product_name' => null, 'product_image_path' => '/images/products/default.svg'])
+            ->assertJsonPath('data.total_quantity', 5);
 
-        $response = $this->deleteJson('/api/cart/items/999');
+        $this->deleteJson("/api/cart/items/{$variant->id}")->assertOk()
+            ->assertJsonPath('data.product_variant_id', $variant->id);
+        $this->getJson('/api/cart')->assertOk()
+            ->assertJsonCount(1, 'data.items')
+            ->assertJsonFragment($otherItem)
+            ->assertJsonPath('data.total_quantity', 3);
+    }
 
-        $response->assertStatus(404);
+    public function test_destroy_uses_cart_membership_when_variant_no_longer_exists(): void
+    {
+        $member = Member::factory()->create();
+        $otherMember = Member::factory()->create();
+        $variant = ProductVariant::factory()->create();
+        Sanctum::actingAs($member);
+        $this->postJson('/api/cart/items', ['product_variant_id' => $variant->id, 'quantity' => 1])->assertCreated();
+        $variant->forceDelete();
+
+        Sanctum::actingAs($otherMember);
+        $this->deleteJson("/api/cart/items/{$variant->id}")->assertNotFound();
+
+        Sanctum::actingAs($member);
+        $this->deleteJson("/api/cart/items/{$variant->id}")->assertOk()
+            ->assertJsonPath('data.product_variant_id', $variant->id);
+        $this->deleteJson("/api/cart/items/{$variant->id}")->assertNotFound();
+        $this->deleteJson('/api/cart/items/999999999999999999999999')->assertNotFound();
     }
 
     /**

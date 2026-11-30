@@ -13,6 +13,7 @@ use App\Repositories\OrderDetailRepository;
 use App\Repositories\OrderRepository;
 use App\Repositories\ProductVariantRepository;
 use App\Stores\CartStore;
+use App\Stores\MemberCartLock;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Events\Dispatcher;
@@ -45,20 +46,6 @@ class OrderService
      * @var int
      */
     private const int SHIPPING_FEE = 80;
-
-    /**
-     * 結帳鎖定秒數
-     *
-     * @var int
-     */
-    private const int CHECKOUT_LOCK_SECONDS = 10;
-
-    /**
-     * 結帳鎖定等待秒數
-     *
-     * @var int
-     */
-    private const int CHECKOUT_LOCK_WAIT_SECONDS = 3;
 
     public function __construct(
         private OrderRepository $orderRepository,
@@ -164,8 +151,7 @@ class OrderService
         $storeData ??= [];
 
         try {
-            return $this->cache->lock("checkout:member:{$memberId}", self::CHECKOUT_LOCK_SECONDS)
-                ->block(self::CHECKOUT_LOCK_WAIT_SECONDS, fn () => $this->storeOrderWithLock($memberId, $idempotencyKey, $paymentMethod, $shippingMethod, $recipientData, $storeData));
+            return MemberCartLock::run($this->cache, $memberId, fn () => $this->storeOrderWithLock($memberId, $idempotencyKey, $paymentMethod, $shippingMethod, $recipientData, $storeData));
         } catch (LockTimeoutException $e) {
             return [
                 'status' => 409,
