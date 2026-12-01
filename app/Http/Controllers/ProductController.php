@@ -8,24 +8,18 @@ use App\Repositories\ProductRepository;
 use App\Services\ProductService;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 
 class ProductController extends Controller
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
-        private ProductService $productService
+        private ProductService $productService,
     ) {}
 
     /**
      * 取得熱門產品列表
-     *
-     * @return \Illuminate\Http\Resources\Json\AnonymousResourceCollection
      */
-    public function index(Request $request)
+    public function index(Request $request): AnonymousResourceCollection
     {
         // 資料格式驗證
         $validated = $request->validate([
@@ -55,10 +49,8 @@ class ProductController extends Controller
 
     /**
      * 取得單一產品資料
-     *
-     * @return \App\Http\Resources\ProductResource
      */
-    public function show(Product $product)
+    public function show(Product $product): ProductResource
     {
         $productData = $this->productService->getProductData($product);
 
