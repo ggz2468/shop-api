@@ -103,7 +103,7 @@ API 契約與限制見[購物車 API](../api/cart.md)及[購物車業務規則](
 | 結帳扣庫存後暫停，同會員再加另一個規格 | 兩邊皆回 `201`；訂單只包含原品項，新品項保留、庫存不因加購物車而扣除 | [test_add_waits_for_checkout_and_survives_its_cart_clear](../../tests/Feature/OrderCreationConcurrencyTest.php) |
 | 會員鎖持續被占用 | GET 仍可讀；新增回 `503` 且不改資料；解鎖後可重新新增 | [test_cart_write_times_out_without_mutation_while_reads_remain_available](../../tests/Feature/CartControllerTest.php) |
 
-並行測試用獨立 PHP 行程、共享 file cache 與明確同步點。這不等同於 Redis 多節點與故障、鎖租期耗盡，或瀏覽器 Cookie 政策的驗收。
+並行測試用獨立 PHP 行程、共享 file cache 與明確同步點，驗證購物車寫入與結帳透過 [MemberCartLock](../../app/Support/MemberCartLock.php) 競爭同一把會員鎖。這不等同於 Redis 多節點與故障、鎖租期耗盡，或瀏覽器 Cookie 政策的驗收。
 
 ## 局部測試與驗證範圍
 

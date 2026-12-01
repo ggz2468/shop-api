@@ -13,7 +13,7 @@ use App\Repositories\OrderDetailRepository;
 use App\Repositories\OrderRepository;
 use App\Repositories\ProductVariantRepository;
 use App\Stores\CartStore;
-use App\Stores\MemberCartLock;
+use App\Support\MemberCartLock;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Events\Dispatcher;

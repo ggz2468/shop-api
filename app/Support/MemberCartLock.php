@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Stores;
+namespace App\Support;
 
 use Closure;
 use Illuminate\Cache\CacheManager;

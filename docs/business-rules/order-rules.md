@@ -240,7 +240,7 @@ Session 案例使用真實 middleware 與登入／登出 endpoint，但採 array
 
 #### 7.1 會員 checkout lock
 
-同會員的結帳與[購物車寫入](cart-rules.md#並行與故障範圍)透過共享 checkout lock 序列化，避免同時消費同一份購物車或清掉後到的變更。目前鎖租期為 10 秒、最多等待 3 秒。
+同會員的結帳與[購物車寫入](cart-rules.md#並行與故障範圍)透過 [MemberCartLock](../../app/Support/MemberCartLock.php) 共用 checkout lock，避免同時消費同一份購物車或清掉後到的變更。目前鎖租期為 10 秒、最多等待 3 秒。
 
 - 相同 key 並行：先完成者 `201`，後者等鎖後 `200` 並取得同一訂單，不重複扣庫存、建立付款交易或派送事件。
 - 不同 key 並行：若期間沒有新購物車寫入，先取得鎖者成功並清空購物車，另一請求取鎖後因空購物車回傳 `409`。

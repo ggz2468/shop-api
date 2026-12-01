@@ -4,7 +4,7 @@ namespace App\Services;
 
 use App\Repositories\ProductVariantRepository;
 use App\Stores\CartStore;
-use App\Stores\MemberCartLock;
+use App\Support\MemberCartLock;
 use Closure;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Contracts\Cache\LockTimeoutException;
