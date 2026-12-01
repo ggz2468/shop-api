@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use App\Cache\ProductCache;
 use App\Models\Product;
 use App\Repositories\ProductRepository;
 use App\Services\ProductService;
@@ -43,7 +44,7 @@ class ProductServiceTest extends TestCase
             )
             ->willReturn($expected);
 
-        $service = new ProductService($productRepository, $cacheManager, $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
 
         $result = $service->getPopularProducts();
 
@@ -70,7 +71,7 @@ class ProductServiceTest extends TestCase
             ->with(15, 3)
             ->willReturn($expected);
 
-        $service = new ProductService($productRepository, $cacheManager, $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
 
         $result = $service->getPopularProducts(15, 3);
 
@@ -110,10 +111,6 @@ class ProductServiceTest extends TestCase
             ->with('product_view_counts', 1, '9');
 
         $taggedCache = Mockery::mock();
-        $taggedCache->shouldReceive('has')
-            ->once()
-            ->with('product:9')
-            ->andReturn(true);
         $taggedCache->shouldReceive('get')
             ->once()
             ->with('product:9')
@@ -127,7 +124,7 @@ class ProductServiceTest extends TestCase
             ->andReturn($taggedCache);
 
         $productRepository = $this->createMock(ProductRepository::class);
-        $service = new ProductService($productRepository, $cacheManager, $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
 
         $result = $service->getProductData($product);
 
@@ -187,23 +184,21 @@ class ProductServiceTest extends TestCase
             ->with('product_view_counts', 1, '11');
 
         $taggedCache = Mockery::mock();
-        $taggedCache->shouldReceive('has')
+        $taggedCache->shouldReceive('get')
             ->once()
             ->with('product:11')
-            ->andReturn(false);
+            ->andReturnNull();
         $taggedCache->shouldReceive('put')
             ->once()
             ->with('product:11', $expectedData, 3600);
-        $taggedCache->shouldNotReceive('get');
-
         $cacheManager = Mockery::mock(CacheManager::class);
         $cacheManager->shouldReceive('tags')
-            ->once()
+            ->twice()
             ->with(['products'])
             ->andReturn($taggedCache);
 
         $productRepository = $this->createMock(ProductRepository::class);
-        $service = new ProductService($productRepository, $cacheManager, $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
 
         $result = $service->getProductData($product);
 
@@ -263,22 +258,22 @@ class ProductServiceTest extends TestCase
             ->with('product_view_counts', 1, '21');
 
         $taggedCache = Mockery::mock();
-        $taggedCache->shouldReceive('has')
+        $taggedCache->shouldReceive('get')
             ->once()
             ->with('product:21')
-            ->andReturn(false);
+            ->andReturnNull();
         $taggedCache->shouldReceive('put')
             ->once()
             ->with('product:21', $expectedData, 3600);
 
         $cacheManager = Mockery::mock(CacheManager::class);
         $cacheManager->shouldReceive('tags')
-            ->once()
+            ->twice()
             ->with(['products'])
             ->andReturn($taggedCache);
 
         $productRepository = $this->createMock(ProductRepository::class);
-        $service = new ProductService($productRepository, $cacheManager, $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
 
         $result = $service->getProductData($product);
 

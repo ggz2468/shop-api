@@ -2,9 +2,9 @@
 
 namespace App\Console\Commands;
 
+use App\Cache\ProductCache;
 use App\Models\Product;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 
@@ -27,7 +27,7 @@ class SyncProductViewCounts extends Command
     /**
      * Execute the console command.
      */
-    public function handle()
+    public function handle(ProductCache $productCache)
     {
         // 從 Redis 獲取產品的被瀏覽次數
         $productViewCounts = Redis::zrange('product_view_counts', 0, -1, ['withscores' => true]);
@@ -58,11 +58,7 @@ class SyncProductViewCounts extends Command
             }
         });
 
-        // 清除產品列表索引快取，確保分頁 key 都能失效
-        Cache::tags(['products_index'])->flush();
-
-        // 將所有產品資料的 Cache 清除，以確保下一次讀取時能從資料庫獲取最新的被瀏覽次數
-        Cache::tags(['products'])->flush();
+        $productCache->invalidate();
 
         // 清除 Redis 中的產品被瀏覽次數資料
         Redis::del('product_view_counts');

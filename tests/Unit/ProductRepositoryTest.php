@@ -2,17 +2,45 @@
 
 namespace Tests\Unit;
 
+use App\Cache\ProductCache;
 use App\Models\Image;
 use App\Models\Product;
 use App\Repositories\ProductRepository;
+use App\Services\ProductService;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Redis;
 use Mockery;
 use Tests\TestCase;
 
 class ProductRepositoryTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_view_count_sync_refreshes_the_shared_product_data_and_page_index(): void
+    {
+        config()->set('cache.default', 'array');
+        $leader = Product::factory()->create(['name' => 'Original', 'view_counts' => 10]);
+        $challenger = Product::factory()->create(['view_counts' => 2]);
+        Redis::shouldReceive('zIncrby')->twice()->with('product_view_counts', 1, (string) $leader->id);
+        Redis::shouldReceive('zrange')->once()->with('product_view_counts', 0, -1, ['withscores' => true])
+            ->andReturn([$challenger->id => 20]);
+        Redis::shouldReceive('del')->once()->with('product_view_counts');
+
+        $repository = app(ProductRepository::class);
+        $service = app(ProductService::class);
+        $original = $repository->getProducts(1)['products'][0];
+        $this->assertSame($leader->id, $original['id']);
+        $leader->update(['name' => 'Updated']);
+        $this->assertSame($original, $service->getProductData($leader));
+
+        $this->artisan('app:sync-product-view-counts')->assertSuccessful();
+
+        $this->assertSame('Updated', $service->getProductData($leader)['name']);
+        $newLeader = $repository->getProducts(1)['products'][0];
+        $this->assertSame($challenger->id, $newLeader['id']);
+        $this->assertSame(22, $newLeader['view_counts']);
+    }
 
     protected function tearDown(): void
     {
@@ -81,7 +109,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository($cacheManager);
+        $repository = new ProductRepository(new ProductCache($cacheManager));
 
         $result = $repository->getProducts();
 
@@ -181,7 +209,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository($cacheManager);
+        $repository = new ProductRepository(new ProductCache($cacheManager));
 
         $result = $repository->getProducts();
 
@@ -274,7 +302,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository($cacheManager);
+        $repository = new ProductRepository(new ProductCache($cacheManager));
 
         $result = $repository->getProducts(3, 2);
 
@@ -316,7 +344,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository($cacheManager);
+        $repository = new ProductRepository(new ProductCache($cacheManager));
 
         $result = $repository->getProducts();
 
@@ -373,7 +401,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository($cacheManager);
+        $repository = new ProductRepository(new ProductCache($cacheManager));
 
         $result = $repository->getProducts();
 
@@ -440,7 +468,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository($cacheManager);
+        $repository = new ProductRepository(new ProductCache($cacheManager));
 
         $result = $repository->getProducts();
 
