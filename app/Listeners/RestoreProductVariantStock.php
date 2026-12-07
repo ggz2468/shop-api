@@ -2,18 +2,20 @@
 
 namespace App\Listeners;
 
+use App\Cache\ProductCache;
 use App\Enums\Order\Status as OrderStatus;
 use App\Events\OrderCanceled;
 use App\Models\Order;
 use App\Models\ProductVariant;
-use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use RuntimeException;
 
 class RestoreProductVariantStock
 {
     public function __construct(
-        private ConnectionInterface $db,
+        private Connection $db,
+        private ProductCache $productCache,
     ) {}
 
     public function handle(OrderCanceled $event): void
@@ -33,7 +35,8 @@ class RestoreProductVariantStock
             }
 
             // Match checkout's product lock order, including orders whose details were inserted in reverse.
-            foreach ($order->orderDetails->sortBy('product_variant_id')->groupBy('product_variant_id') as $variantId => $details) {
+            $detailsByVariant = $order->orderDetails->sortBy('product_variant_id')->groupBy('product_variant_id');
+            foreach ($detailsByVariant as $variantId => $details) {
                 if (ProductVariant::query()
                     ->where('id', $variantId)
                     ->increment('stock_quantity', (int) $details->sum('quantity')) !== 1) {
@@ -42,6 +45,12 @@ class RestoreProductVariantStock
             }
 
             $order->update(['status' => OrderStatus::CANCELED->value]);
+
+            // 清除產品快取
+            if ($detailsByVariant->isNotEmpty()) {
+                $productIds = ProductVariant::query()->whereKey($detailsByVariant->keys()->all())->pluck('product_id')->all();
+                $this->db->afterCommit(fn () => $this->productCache->forgetProducts($productIds));
+            }
         });
     }
 }

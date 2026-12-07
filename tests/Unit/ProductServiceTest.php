@@ -11,6 +11,7 @@ use Illuminate\Redis\RedisManager;
 use Illuminate\Support\Collection;
 use Mockery;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
 
 class ProductServiceTest extends TestCase
 {
@@ -44,7 +45,7 @@ class ProductServiceTest extends TestCase
             )
             ->willReturn($expected);
 
-        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager, new NullLogger), $redisManager);
 
         $result = $service->getPopularProducts();
 
@@ -71,7 +72,7 @@ class ProductServiceTest extends TestCase
             ->with(15, 3)
             ->willReturn($expected);
 
-        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager, new NullLogger), $redisManager);
 
         $result = $service->getPopularProducts(15, 3);
 
@@ -124,7 +125,7 @@ class ProductServiceTest extends TestCase
             ->andReturn($taggedCache);
 
         $productRepository = $this->createMock(ProductRepository::class);
-        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager, new NullLogger), $redisManager);
 
         $result = $service->getProductData($product);
 
@@ -198,7 +199,7 @@ class ProductServiceTest extends TestCase
             ->andReturn($taggedCache);
 
         $productRepository = $this->createMock(ProductRepository::class);
-        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager, new NullLogger), $redisManager);
 
         $result = $service->getProductData($product);
 
@@ -273,7 +274,7 @@ class ProductServiceTest extends TestCase
             ->andReturn($taggedCache);
 
         $productRepository = $this->createMock(ProductRepository::class);
-        $service = new ProductService($productRepository, new ProductCache($cacheManager), $redisManager);
+        $service = new ProductService($productRepository, new ProductCache($cacheManager, new NullLogger), $redisManager);
 
         $result = $service->getProductData($product);
 

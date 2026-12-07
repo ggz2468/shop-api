@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use App\Cache\ProductCache;
 use App\Enums\Order\PaymentMethod;
 use App\Enums\Order\PaymentStatus;
 use App\Enums\Order\ShippingMethod;
@@ -24,7 +25,7 @@ use Exception;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Events\Dispatcher;
-use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Connection;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -638,7 +639,7 @@ class OrderServiceTest extends TestCase
         ?OrderDetailRepository $orderDetailRepository = null,
         ?ProductVariantRepository $productVariantRepository = null,
         ?CartStore $cartStore = null,
-        ?ConnectionInterface $db = null,
+        ?Connection $db = null,
         ?LoggerInterface $logger = null,
         ?CacheManager $cache = null,
         ?Dispatcher $events = null,
@@ -648,11 +649,12 @@ class OrderServiceTest extends TestCase
             $orderDetailRepository ?? new OrderDetailRepository,
             $productVariantRepository ?? new ProductVariantRepository,
             $cartStore ?? app(CartStore::class),
-            $db ?? app(ConnectionInterface::class),
+            $db ?? app(Connection::class),
             $logger ?? app(LoggerInterface::class),
             $cache ?? app(CacheManager::class),
             $events ?? app(Dispatcher::class),
             app(OrderPaymentTransactionService::class),
+            app(ProductCache::class),
         );
     }
 

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Cache\ProductCache;
 use App\Enums\Order\PaymentStatus;
 use App\Enums\Order\ShippingMethod;
 use App\Enums\Order\Status;
@@ -17,7 +18,7 @@ use App\Support\MemberCartLock;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Events\Dispatcher;
-use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Connection;
 use Illuminate\Database\QueryException;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Psr\Log\LoggerInterface;
@@ -52,11 +53,12 @@ class OrderService
         private OrderDetailRepository $orderDetailRepository,
         private ProductVariantRepository $productVariantRepository,
         private CartStore $cartStore,
-        private ConnectionInterface $db,
+        private Connection $db,
         private LoggerInterface $logger,
         private CacheManager $cache,
         private Dispatcher $events,
         private OrderPaymentTransactionService $orderPaymentTransactionService,
+        private ProductCache $productCache,
     ) {}
 
     /**
@@ -291,6 +293,7 @@ class OrderService
                 $totalAmount = 0;
                 $cartItems = collect($cartItems)->sortBy('product_variant_id')->values()->all();
                 $orderDetailsData = [];
+                $productIds = [];
                 foreach ($cartItems as $item) {
                     $productVariant = $this->productVariantRepository->first(['id', $item['product_variant_id']]);
 
@@ -311,6 +314,7 @@ class OrderService
                         throw new RuntimeException('產品庫存不足。', 409);
                     }
 
+                    $productIds[] = $productVariant->product_id;
                     $subtotal = $productVariant->price * $item['quantity'];
                     $totalAmount += $subtotal;
 
@@ -365,6 +369,9 @@ class OrderService
 
                 // 清空購物車
                 $this->cartStore->clearCart($memberId);
+
+                // 清除產品快取
+                $this->db->afterCommit(fn () => $this->productCache->forgetProducts($productIds));
             });
 
             if ($order !== null && $order === $existingOrder) {

@@ -11,6 +11,7 @@ use Illuminate\Cache\CacheManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Redis;
 use Mockery;
+use Psr\Log\NullLogger;
 use Tests\TestCase;
 
 class ProductRepositoryTest extends TestCase
@@ -109,7 +110,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository(new ProductCache($cacheManager));
+        $repository = new ProductRepository(new ProductCache($cacheManager, new NullLogger));
 
         $result = $repository->getProducts();
 
@@ -209,7 +210,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository(new ProductCache($cacheManager));
+        $repository = new ProductRepository(new ProductCache($cacheManager, new NullLogger));
 
         $result = $repository->getProducts();
 
@@ -302,7 +303,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository(new ProductCache($cacheManager));
+        $repository = new ProductRepository(new ProductCache($cacheManager, new NullLogger));
 
         $result = $repository->getProducts(3, 2);
 
@@ -344,7 +345,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository(new ProductCache($cacheManager));
+        $repository = new ProductRepository(new ProductCache($cacheManager, new NullLogger));
 
         $result = $repository->getProducts();
 
@@ -401,7 +402,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository(new ProductCache($cacheManager));
+        $repository = new ProductRepository(new ProductCache($cacheManager, new NullLogger));
 
         $result = $repository->getProducts();
 
@@ -468,7 +469,7 @@ class ProductRepositoryTest extends TestCase
             ->with(['products'])
             ->andReturn($productsCache);
 
-        $repository = new ProductRepository(new ProductCache($cacheManager));
+        $repository = new ProductRepository(new ProductCache($cacheManager, new NullLogger));
 
         $result = $repository->getProducts();
 

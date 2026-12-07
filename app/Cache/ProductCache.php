@@ -4,6 +4,9 @@ namespace App\Cache;
 
 use Closure;
 use Illuminate\Cache\CacheManager;
+use Predis\PredisException;
+use Psr\Log\LoggerInterface;
+use RedisException;
 
 final class ProductCache
 {
@@ -15,6 +18,7 @@ final class ProductCache
 
     public function __construct(
         private CacheManager $cache,
+        private LoggerInterface $logger,
     ) {}
 
     /**
@@ -71,6 +75,25 @@ final class ProductCache
         }
 
         $this->cache->tags([self::PRODUCT_TAG])->putMany($entries, self::TTL_SECONDS);
+    }
+
+    /** @param array<int, int> $productIds */
+    public function forgetProducts(array $productIds): void
+    {
+        $store = $this->cache->store();
+        if (! $store->supportsTags()) {
+            return;
+        }
+
+        $products = $store->tags([self::PRODUCT_TAG]);
+
+        foreach (array_unique($productIds) as $productId) {
+            try {
+                $products->forget($this->productKey($productId));
+            } catch (RedisException|PredisException $e) {
+                $this->logger->warning('商品快取失效失敗', ['product_id' => $productId, 'exception' => $e]);
+            }
+        }
     }
 
     public function invalidate(): void

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Cache\ProductCache;
 use App\Enums\Order\PaymentMethod;
 use App\Enums\Order\PaymentStatus;
 use App\Enums\Order\ShippingMethod;
@@ -34,6 +35,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Redis;
 use Laravel\Sanctum\Sanctum;
 use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -1880,6 +1882,55 @@ class OrderControllerTest extends TestCase
             ->assertJsonPath('data.number', 'ORD20260823K7P4XQ');
     }
 
+    public function test_product_cache_refreshes_after_checkout_and_cancellation_without_clearing_the_index(): void
+    {
+        config()->set('cache.default', 'array');
+        Event::fake([OrderCreated::class]);
+        $member = Member::factory()->create();
+        Sanctum::actingAs($member);
+        $variant = ProductVariant::factory()->create(['stock_quantity' => 5]);
+        $other = Product::factory()->create();
+        $cache = app(ProductCache::class);
+        Redis::shouldReceive('zIncrby')->once()->with('product_view_counts', 1, (string) $variant->product_id);
+        $this->getJson('/api/products')->assertOk();
+        $this->assertNotNull($cache->get($variant->product_id));
+        $otherCached = $cache->get($other->id);
+        $this->assertNotNull($otherCached);
+        $index = $cache->rememberPageIds(1, 10, fn () => $this->fail('Expected a cached product index.'));
+        app(CartStore::class)->storeItem($member->id, $variant->id, 2);
+
+        $orderId = $this->postJson('/api/orders', [
+            'payment_method' => PaymentMethod::CREDIT_CARD->value,
+            'shipping_method' => ShippingMethod::HOME_DELIVERY->value,
+            'recipient_name' => '王小明',
+            'recipient_phone' => '0912345678',
+            'recipient_zip_code' => '100',
+            'recipient_address' => '台北市信義區測試路 1 號',
+        ], ['Idempotency-Key' => 'stock-cache-checkout'])->assertCreated()->json('data.id');
+
+        $this->assertNull($cache->get($variant->product_id));
+        $this->assertSame($otherCached, $cache->get($other->id));
+        $this->assertSame($index, $cache->rememberPageIds(1, 10, fn () => $this->fail('Index was invalidated.')));
+        $this->getJson("/api/products/{$variant->product_id}")->assertOk()
+            ->assertJsonPath('data.variants.0.stock_quantity', 3);
+
+        DB::transaction(function () use ($orderId, $cache, $variant): void {
+            $this->patchJson("/api/orders/{$orderId}/cancel")->assertOk();
+            $this->assertSame(3, $cache->get($variant->product_id)['variants'][0]['stock_quantity']);
+        });
+        $this->assertNull($cache->get($variant->product_id));
+        $this->assertSame($otherCached, $cache->get($other->id));
+        $this->assertSame($index, $cache->rememberPageIds(1, 10, fn () => $this->fail('Index was invalidated.')));
+        $productIndex = array_search($variant->product_id, $index, true);
+        $this->assertNotFalse($productIndex);
+        $this->getJson('/api/products')->assertOk()
+            ->assertJsonPath("data.{$productIndex}.id", $variant->product_id)
+            ->assertJsonPath("data.{$productIndex}.variants.0.stock_quantity", 5);
+
+        $this->patchJson("/api/orders/{$orderId}/cancel")->assertOk();
+        $this->assertSame(5, $cache->get($variant->product_id)['variants'][0]['stock_quantity']);
+    }
+
     /**
      * 建立訂單: 真實結帳流程會建立訂單、明細、扣庫存、清空購物車並 dispatch OrderCreated。
      */
@@ -2210,6 +2261,9 @@ class OrderControllerTest extends TestCase
         $cartBefore = app(CartStore::class)->getItems($member->id);
         $firstBefore = $first->refresh()->getAttributes();
         $secondBefore = $second->fresh()?->getAttributes();
+        $productCache = app(ProductCache::class);
+        $cachedProduct = ['id' => $first->product_id];
+        $productCache->put($first->product_id, $cachedProduct);
         $baseline = DB::transactionLevel();
         $stockWrites = 0;
         $injected = false;
@@ -2249,6 +2303,7 @@ class OrderControllerTest extends TestCase
         $this->assertSame($baseline, DB::transactionLevel());
         $this->assertSame($firstBefore, $first->refresh()->getAttributes());
         $this->assertSame($secondBefore, $second->fresh()?->getAttributes());
+        $this->assertSame($cachedProduct, $productCache->get($first->product_id));
         $this->assertSame(0, $member->orders()->count());
         $this->assertDatabaseCount('order_details', 0);
         $this->assertDatabaseCount('payment_transactions', 0);
@@ -2760,6 +2815,9 @@ class OrderControllerTest extends TestCase
         $secondDetail = OrderDetail::factory()->for($order)->create(['quantity' => 3]);
         $secondVariant = $secondDetail->productVariant;
         $secondBefore = $secondVariant->getAttributes();
+        $productCache = app(ProductCache::class);
+        $cachedProduct = ['id' => $variant->product_id];
+        $productCache->put($variant->product_id, $cachedProduct);
         Sanctum::actingAs($order->member);
         $before = $this->snapshot($order, $variant, $payment);
         $baselineTransactionLevel = DB::transactionLevel();
@@ -2794,6 +2852,7 @@ class OrderControllerTest extends TestCase
         $this->assertSame($baselineTransactionLevel, DB::transactionLevel());
         $this->assertSame($before, $this->snapshot($order, $variant, $payment));
         $this->assertSame($secondBefore, $secondVariant->refresh()->getAttributes());
+        $this->assertSame($cachedProduct, $productCache->get($variant->product_id));
         $this->assertDatabaseCount('shipments', 0);
     }
 

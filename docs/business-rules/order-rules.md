@@ -224,6 +224,8 @@ Session 案例使用真實 middleware 與登入／登出 endpoint，但採 array
 
 ### 5. 商品庫存扣除
 
+結帳扣庫存與取消回補都只在最外層資料庫交易提交後，清除受影響商品的展示快取，不清除熱門列表索引。詳見[庫存變更後失效](../architecture/product-cache.md#庫存變更後失效)。
+
 結帳時重新讀取庫存，並以帶有「庫存至少等於購買量」條件的 atomic decrement 扣除，不得使用不安全的 read-then-write。
 
 多商品以 `product_variant_id` 由小至大扣庫存，與取消回補順序一致，即使購物車加入順序相反亦同。庫存不得為負數。

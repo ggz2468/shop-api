@@ -255,6 +255,8 @@ PAID 交易搭配 UNPAID／FAILED 訂單的 fixture 用來固定既有資格規�
 
 #### 部分寫入後完整 rollback
 
+商品快取案例位於 [OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php)：`test_product_cache_refreshes_after_checkout_and_cancellation_without_clearing_the_index` 驗證扣庫存後詳情讀到新庫存、回補在外層交易提交前保留快取、提交後列表讀到新庫存。其他商品與分頁索引保持不變，重複取消不再次清除。結帳與取消的資料庫回滾案例同時檢查已預填的商品快取仍保留。
+
 下表皆對應 [tests/Feature/OrderControllerTest.php](../../tests/Feature/OrderControllerTest.php) 的 `test_store_rolls_back_partial_checkout_without_leaving_orders_details_or_payments`。購物車以反序加入兩項商品、各購買 2，第一項庫存為 5，第二項除不足案例外為 7。每個案例皆驗證資料庫原始欄位快照、購物車及 transaction depth，且不洩漏 exception、trace 或注入的內部欄位名稱。
 
 | 情境 | 預期結果 | 測試方法 |
