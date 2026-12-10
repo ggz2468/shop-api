@@ -2,11 +2,13 @@
 
 namespace Tests\Feature;
 
+use App\Models\Member;
 use App\Models\Product;
 use App\Models\ProductSpec;
 use App\Models\ProductVariant;
 use App\Services\ProductService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Redis;
 use Mockery;
 use Tests\TestCase;
 
@@ -18,7 +20,154 @@ class ProductControllerTest extends TestCase
     {
         parent::setUp();
 
-        $this->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class);
+        config()->set('cache.default', 'array');
+    }
+
+    /**
+     * 產品列表：無舊快取時，排除軟刪除商品並穩定排序；超出末頁回傳 200 與空清單。
+     */
+    public function test_index_orders_and_paginates_visible_products_from_the_database(): void
+    {
+        $older = Product::factory()->create(['view_counts' => 30]);
+        $newer = Product::factory()->create(['view_counts' => 30]);
+        $popular = Product::factory()->create(['view_counts' => 50]);
+        Product::factory()->create(['view_counts' => 100])->delete();
+
+        foreach ([1 => [$popular->id, $older->id], 2 => [$newer->id]] as $page => $ids) {
+            $response = $this->getJson("/api/products?row_counts_per_page=2&page={$page}")
+                ->assertOk()
+                ->assertJsonPath('meta.current_page', $page)
+                ->assertJsonPath('meta.per_page', 2)
+                ->assertJsonPath('meta.total', 3)
+                ->assertJsonPath('meta.last_page', 2);
+
+            $this->assertSame($ids, array_column($response->json('data'), 'id'));
+        }
+
+        $this->getJson('/api/products?row_counts_per_page=2&page=3')
+            ->assertOk()
+            ->assertJsonStructure(['meta' => ['from', 'to']])
+            ->assertJsonPath('data', [])
+            ->assertJsonPath('meta.current_page', 3)
+            ->assertJsonPath('meta.per_page', 2)
+            ->assertJsonPath('meta.last_page', 2)
+            ->assertJsonPath('meta.from', null)
+            ->assertJsonPath('meta.to', null)
+            ->assertJsonPath('meta.total', 3);
+    }
+
+    /**
+     * 產品詳情：排除軟刪除規格，無圖時使用預設圖；命中快取仍累計瀏覽，商品軟刪除後則回傳 404。
+     */
+    public function test_show_returns_visible_variants_and_counts_each_view_even_on_cache_hit(): void
+    {
+        $variant = ProductVariant::factory()->create(['stock_quantity' => 4]);
+        $product = $variant->product;
+        $product->update(['view_counts' => 15]);
+        ProductVariant::factory()->for($product)->create()->delete();
+        Redis::shouldReceive('zIncrby')->twice()->with('product_view_counts', 1, (string) $product->id);
+        $url = "/api/products/{$product->id}";
+
+        $first = $this->getJson($url)->assertOk()
+            ->assertJsonPath('data.id', $product->id)
+            ->assertJsonPath('data.view_counts', 15)
+            ->assertJsonPath('data.image_path', '/images/products/default.svg')
+            ->assertJsonCount(1, 'data.variants')
+            ->assertJsonPath('data.variants.0.id', $variant->id)
+            ->assertJsonPath('data.variants.0.stock_quantity', 4);
+
+        $product->update(['name' => 'Changed after caching']);
+        $this->getJson($url)->assertOk()->assertExactJson($first->json());
+        $this->assertSame(15, $product->refresh()->view_counts);
+
+        $product->delete();
+        $this->getJson($url)->assertNotFound();
+    }
+
+    /**
+     * 產品查詢：同一匿名 IP 的列表與詳情共用每分鐘 120 次額度，第 121 次回傳 429，到期後可再次查詢。
+     */
+    public function test_product_reads_share_the_minute_limit_and_recover_after_expiry(): void
+    {
+        $product = Product::factory()->create();
+        $this->stubProductReadsForRateLimit();
+        $this->freezeSecond();
+        $detail = "/api/products/{$product->id}";
+
+        for ($count = 0; $count < 60; $count++) {
+            $this->getJson('/api/products')->assertOk();
+            $this->getJson($detail)->assertOk();
+        }
+
+        $this->getJson($detail)->assertTooManyRequests()->assertHeader('Retry-After');
+        $this->travel(61)->seconds();
+        $this->getJson($detail)->assertOk();
+    }
+
+    /**
+     * 產品查詢：會員換 IP 不重置分鐘額度；共用同一 IP 的不同會員各有自己的分鐘額度。
+     */
+    public function test_product_reads_share_the_minute_limit_by_member_across_ips(): void
+    {
+        $product = Product::factory()->create();
+        $member = Member::factory()->create();
+        $otherMember = Member::factory()->create();
+        $this->stubProductReadsForRateLimit();
+        $this->freezeSecond();
+        $detail = "/api/products/{$product->id}";
+
+        $this->actingAs($member, 'web')->withServerVariables(['REMOTE_ADDR' => '192.0.2.21']);
+        for ($count = 0; $count < 60; $count++) {
+            $this->getJson('/api/products')->assertOk();
+            $this->getJson($detail)->assertOk();
+        }
+
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.22'])
+            ->getJson($detail)
+            ->assertTooManyRequests()
+            ->assertHeader('Retry-After');
+
+        $this->actingAs($otherMember, 'web')->withServerVariables(['REMOTE_ADDR' => '192.0.2.21'])
+            ->getJson('/api/products')
+            ->assertOk();
+    }
+
+    /**
+     * 產品查詢：列表與詳情共用每 IP 每小時 1,000 次額度，超限不影響其他 IP，且到期後恢復。
+     */
+    public function test_product_reads_share_the_hour_limit_and_isolate_it_by_ip(): void
+    {
+        $product = Product::factory()->create();
+        $this->stubProductReadsForRateLimit();
+        $start = now()->startOfSecond();
+        $detail = "/api/products/{$product->id}";
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.21']);
+
+        for ($count = 0; $count < 500; $count++) {
+            $this->travelTo($start->copy()->addSeconds(intdiv($count, 60) * 61));
+            $this->getJson('/api/products')->assertOk();
+            $this->getJson($detail)->assertOk();
+        }
+
+        $this->getJson('/api/products')->assertTooManyRequests()->assertHeader('Retry-After');
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.22'])->getJson($detail)->assertOk();
+        $this->travelTo($start->copy()->addSeconds(3601));
+        $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.21'])->getJson('/api/products')->assertOk();
+    }
+
+    private function stubProductReadsForRateLimit(): void
+    {
+        $service = Mockery::mock(ProductService::class);
+        $service->shouldReceive('getPopularProducts')->andReturn(['products' => [], 'total_row_counts' => 0]);
+        $service->shouldReceive('getProductData')->andReturn([
+            'id' => 1,
+            'name' => 'Product',
+            'description' => '',
+            'view_counts' => 0,
+            'image_path' => '/images/products/default.svg',
+            'variants' => [],
+        ]);
+        $this->app->instance(ProductService::class, $service);
     }
 
     /**
@@ -282,10 +431,31 @@ class ProductControllerTest extends TestCase
             ->assertJsonPath('data.0.description', '產品E描述')
             ->assertJsonPath('data.0.view_counts', 101)
             ->assertJsonPath('data.0.image_path', '/storage/images/products/e.png')
+            ->assertJsonPath('data.0.variants.0.id', 91)
             ->assertJsonPath('data.0.variants.0.product_spec_id', 9)
             ->assertJsonPath('data.0.variants.0.sku', 'PRODUCT-E-BLACK-M')
             ->assertJsonPath('data.0.variants.0.price', 599)
-            ->assertJsonPath('data.0.variants.0.stock_quantity', 12);
+            ->assertJsonPath('data.0.variants.0.stock_quantity', 12)
+            ->assertJsonPath('data.0.variants.0.spec.color', '黑')
+            ->assertJsonPath('data.0.variants.0.spec.size', 3);
+    }
+
+    /**
+     * 產品列表：查詢失敗時回傳通用 500，不偽裝成空列表或暴露內部錯誤。
+     */
+    public function test_index_returns_500_when_service_throws_unexpected_exception(): void
+    {
+        config()->set('app.debug', false);
+
+        $productService = Mockery::mock(ProductService::class);
+        $productService->shouldReceive('getPopularProducts')
+            ->once()
+            ->andThrow(new \RuntimeException('unexpected error'));
+        $this->app->instance(ProductService::class, $productService);
+
+        $this->getJson('/api/products')
+            ->assertInternalServerError()
+            ->assertExactJson(['message' => 'Server Error']);
     }
 
     /**
@@ -407,10 +577,13 @@ class ProductControllerTest extends TestCase
             ->assertJsonPath('data.description', '產品F描述')
             ->assertJsonPath('data.view_counts', 20)
             ->assertJsonPath('data.image_path', '/storage/images/products/f.png')
+            ->assertJsonPath('data.variants.0.id', $productVariant->id)
             ->assertJsonPath('data.variants.0.product_spec_id', $productSpec->id)
             ->assertJsonPath('data.variants.0.sku', 'PRODUCT-F-BLACK-S')
             ->assertJsonPath('data.variants.0.price', 699)
-            ->assertJsonPath('data.variants.0.stock_quantity', 7);
+            ->assertJsonPath('data.variants.0.stock_quantity', 7)
+            ->assertJsonPath('data.variants.0.spec.color', '黑')
+            ->assertJsonPath('data.variants.0.spec.size', 2);
     }
 
     /**

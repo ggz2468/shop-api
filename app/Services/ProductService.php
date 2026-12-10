@@ -17,7 +17,7 @@ class ProductService
     ) {}
 
     /**
-     * 取得熱門產品: 熱門產品為依據被瀏覽次數由多至少前十名的產品
+     * 依瀏覽次數降冪取得熱門產品；同分按產品 ID 升冪，預設每頁十筆。
      *
      * @return array<string, array<int, array<string, mixed>>|int>
      */
