@@ -12,11 +12,6 @@ use Throwable;
 
 class PasswordResetService
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
         private MemberRepository $memberRepository,
         private CacheRepository $cache,
@@ -29,7 +24,7 @@ class PasswordResetService
      *
      * @return array{status: int, message: string}
      */
-    public function sendResetLink(string $email)
+    public function sendResetLink(string $email): array
     {
         // 透過電子郵件取得會員資料。
         $member = $this->memberRepository->first(['email', $email]);
@@ -95,7 +90,7 @@ class PasswordResetService
      *
      * @return array{status: int, message: string}
      */
-    public function resetPassword(string $token, string $email, string $newPassword)
+    public function resetPassword(string $token, string $email, string $newPassword): array
     {
         $tokenHash = hash('sha256', $token);
         $memberId = $this->cache->pull("password_reset:token:$tokenHash");

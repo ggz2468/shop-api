@@ -10,11 +10,6 @@ use Throwable;
 
 class MemberService
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
         private MemberRepository $memberRepository,
         private VerificationService $verificationService,
@@ -28,7 +23,7 @@ class MemberService
      * @param  array<string, mixed>  $data
      * @return array{status: int, message: string}
      */
-    public function register(array $data)
+    public function register(array $data): array
     {
         try {
             $this->db->transaction(function () use ($data) {

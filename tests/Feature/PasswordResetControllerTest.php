@@ -2,17 +2,94 @@
 
 namespace Tests\Feature;
 
+use App\Models\Member;
+use App\Notifications\PasswordResetLinkNotification;
 use App\Services\PasswordResetService;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Routing\Middleware\ThrottleRequests;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Notification;
 use Mockery;
 use Tests\TestCase;
 
 class PasswordResetControllerTest extends TestCase
 {
+    use RefreshDatabase;
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        $this->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class);
+        $this->withoutMiddleware(ThrottleRequests::class);
+    }
+
+    /**
+     * 密碼重設：到期前仍可使用通知中的 token；重播不能再次更新密碼。
+     */
+    public function test_reset_link_changes_password_and_cannot_be_replayed(): void
+    {
+        $this->withMiddleware(ThrottleRequests::class);
+        config()->set(['cache.default' => 'array', 'services.frontend_url' => 'https://shop.example']);
+        Notification::fake();
+        $this->freezeSecond();
+        $member = Member::factory()->create();
+
+        $payload = [
+            'email' => $member->email,
+            'token' => $this->requestPasswordResetToken($member),
+            'password' => 'NewPassword123',
+            'password_confirmation' => 'NewPassword123',
+        ];
+        $this->travel(599)->seconds();
+        $this->postJson('/api/auth/password/reset', $payload)
+            ->assertOk()
+            ->assertExactJson(['message' => '密碼已成功重設。']);
+        $this->assertTrue(Hash::check('NewPassword123', $member->refresh()->password));
+
+        $this->postJson('/api/auth/password/reset', [
+            ...$payload,
+            'password' => 'ReplayPassword123',
+            'password_confirmation' => 'ReplayPassword123',
+        ])->assertBadRequest();
+        $this->assertTrue(Hash::check('NewPassword123', $member->refresh()->password));
+    }
+
+    /**
+     * 密碼重設：未使用的連結在滿十分鐘時失效，原密碼不變。
+     */
+    public function test_reset_link_expires_after_ten_minutes_without_changing_password(): void
+    {
+        $this->withMiddleware(ThrottleRequests::class);
+        config()->set(['cache.default' => 'array', 'services.frontend_url' => 'https://shop.example']);
+        Notification::fake();
+        $this->freezeSecond();
+        $member = Member::factory()->create();
+        $originalHash = $member->password;
+        $token = $this->requestPasswordResetToken($member);
+
+        $this->travel(600)->seconds();
+        $this->postJson('/api/auth/password/reset', [
+            'email' => $member->email,
+            'token' => $token,
+            'password' => 'NewPassword123',
+            'password_confirmation' => 'NewPassword123',
+        ])->assertBadRequest()
+            ->assertExactJson(['message' => '重設密碼失敗，請確認輸入的資訊是否正確。']);
+
+        $this->assertSame($originalHash, $member->refresh()->password);
+    }
+
+    private function requestPasswordResetToken(Member $member): string
+    {
+        $this->postJson('/api/auth/password/forgot', ['email' => $member->email])->assertOk();
+        $notification = Notification::sent($member, PasswordResetLinkNotification::class)->sole();
+        $this->assertInstanceOf(PasswordResetLinkNotification::class, $notification);
+        $query = parse_url($notification->toMail($member)->viewData['resetPasswordUrl'], PHP_URL_QUERY);
+        $this->assertIsString($query);
+        parse_str($query, $parameters);
+        $this->assertIsString($parameters['token']);
+
+        return $parameters['token'];
     }
 
     /**

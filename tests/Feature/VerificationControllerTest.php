@@ -2,17 +2,95 @@
 
 namespace Tests\Feature;
 
+use App\Models\Member;
+use App\Notifications\EmailVerificationLinkNotification;
 use App\Services\VerificationService;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Routing\Middleware\ThrottleRequests;
+use Illuminate\Support\Facades\Notification;
 use Mockery;
 use Tests\TestCase;
 
 class VerificationControllerTest extends TestCase
 {
+    use RefreshDatabase;
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        $this->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class);
+        $this->withoutMiddleware(ThrottleRequests::class);
+    }
+
+    /**
+     * 郵件驗證：冷卻期間不重送；冷卻到期後重送使舊連結失效，新連結僅能使用一次。
+     */
+    public function test_email_verification_resend_replaces_token_after_cooldown(): void
+    {
+        $this->withMiddleware(ThrottleRequests::class);
+        config()->set(['cache.default' => 'array', 'services.frontend_url' => 'https://shop.example']);
+        Notification::fake();
+        $this->freezeSecond();
+        $member = Member::factory()->create();
+        $send = ['email' => $member->email];
+
+        $this->postJson('/api/verifications/email/send', $send)->assertOk();
+        $this->postJson('/api/verifications/email/send', $send)
+            ->assertTooManyRequests()
+            ->assertHeader('Retry-After');
+        Notification::assertSentToTimes($member, EmailVerificationLinkNotification::class, 1);
+
+        $this->travel(61)->seconds();
+        $this->postJson('/api/verifications/email/send', $send)->assertOk();
+        $notifications = Notification::sent($member, EmailVerificationLinkNotification::class);
+        $this->assertCount(2, $notifications);
+        $tokens = $notifications->map(fn (EmailVerificationLinkNotification $notification): string => $this->emailVerificationToken($notification, $member));
+
+        $this->postJson('/api/verifications/email/verify', ['token' => $tokens[0]])
+            ->assertUnprocessable()
+            ->assertExactJson(['message' => '驗證連結無效或已過期。']);
+        $this->assertNull($member->refresh()->email_verified_at);
+
+        $this->travel(599)->seconds();
+        $this->postJson('/api/verifications/email/verify', ['token' => $tokens[1]])
+            ->assertOk()
+            ->assertExactJson(['message' => '電子郵件驗證成功。']);
+        $this->assertNotNull($member->refresh()->email_verified_at);
+        $this->postJson('/api/verifications/email/verify', ['token' => $tokens[1]])->assertUnprocessable();
+    }
+
+    /**
+     * 郵件驗證：未使用的連結在滿十分鐘時失效，會員仍未驗證。
+     */
+    public function test_email_verification_link_expires_after_ten_minutes_without_verifying_member(): void
+    {
+        $this->withMiddleware(ThrottleRequests::class);
+        config()->set(['cache.default' => 'array', 'services.frontend_url' => 'https://shop.example']);
+        Notification::fake();
+        $this->freezeSecond();
+        $member = Member::factory()->create();
+
+        $this->postJson('/api/verifications/email/send', ['email' => $member->email])->assertOk();
+        $notification = Notification::sent($member, EmailVerificationLinkNotification::class)->sole();
+        $this->assertInstanceOf(EmailVerificationLinkNotification::class, $notification);
+        $token = $this->emailVerificationToken($notification, $member);
+
+        $this->travel(600)->seconds();
+        $this->postJson('/api/verifications/email/verify', ['token' => $token])
+            ->assertUnprocessable()
+            ->assertExactJson(['message' => '驗證連結無效或已過期。']);
+
+        $this->assertNull($member->refresh()->email_verified_at);
+    }
+
+    private function emailVerificationToken(EmailVerificationLinkNotification $notification, Member $member): string
+    {
+        $query = parse_url($notification->toArray($member)['verification_url'], PHP_URL_QUERY);
+        $this->assertIsString($query);
+        parse_str($query, $parameters);
+        $this->assertIsString($parameters['token']);
+
+        return $parameters['token'];
     }
 
     /**

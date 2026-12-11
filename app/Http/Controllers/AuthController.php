@@ -3,27 +3,21 @@
 namespace App\Http\Controllers;
 
 use App\Services\MemberService;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Validation\Rule;
 
 class AuthController extends Controller
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
-        private MemberService $memberService
+        private MemberService $memberService,
     ) {}
 
     /**
      * 會員登入
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function login(Request $request)
+    public function login(Request $request): JsonResponse
     {
         // 資料格式驗證
         $credentials = $request->validate([
@@ -47,10 +41,8 @@ class AuthController extends Controller
 
     /**
      * 會員登出
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function logout(Request $request)
+    public function logout(Request $request): JsonResponse
     {
         // 將使用者登出 web guard
         Auth::guard('web')->logout();
@@ -68,20 +60,16 @@ class AuthController extends Controller
 
     /**
      * 取得目前登入的會員資訊
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function user(Request $request)
+    public function user(Request $request): JsonResponse
     {
-        return response()->json(Auth::user());
+        return response()->json($request->user());
     }
 
     /**
      * 會員註冊
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function register(Request $request)
+    public function register(Request $request): JsonResponse
     {
         // 資料格式驗證
         $validated = $request->validate([

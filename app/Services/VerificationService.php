@@ -12,11 +12,6 @@ use Throwable;
 
 class VerificationService
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
         private MemberRepository $memberRepository,
         private CacheRepository $cache,
@@ -29,7 +24,7 @@ class VerificationService
      *
      * @return array{status: int, message: string}
      */
-    public function sendEmailVerificationLink(string $email)
+    public function sendEmailVerificationLink(string $email): array
     {
         // 透過電子郵件取得會員資料
         $member = $this->memberRepository->first(['email', $email]);
@@ -98,7 +93,7 @@ class VerificationService
      *
      * @return array{status: int, message: string}
      */
-    public function verifyEmail(string $token)
+    public function verifyEmail(string $token): array
     {
         $hashedTokenCacheKey = 'email_verify:token:'.hash('sha256', $token);
         $data = $this->cache->pull($hashedTokenCacheKey);

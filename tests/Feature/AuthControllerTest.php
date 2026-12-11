@@ -3,9 +3,11 @@
 namespace Tests\Feature;
 
 use App\Models\Member;
+use App\Notifications\EmailVerificationLinkNotification;
 use App\Services\MemberService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Testing\TestResponse;
 use Mockery;
 use Tests\TestCase;
@@ -13,6 +15,55 @@ use Tests\TestCase;
 class AuthControllerTest extends TestCase
 {
     use RefreshDatabase;
+
+    /**
+     * 註冊：建立會員、雜湊密碼並派送驗證通知，但不自動登入。
+     */
+    public function test_register_creates_member_and_dispatches_verification_without_logging_in(): void
+    {
+        config()->set(['cache.default' => 'array', 'services.frontend_url' => 'https://shop.example']);
+        Notification::fake();
+        $payload = [
+            'national_id_number' => 'A123456789',
+            'email' => 'new-member@example.com',
+            'phone' => '0912345678',
+            'password' => 'InitialPass123',
+        ];
+
+        $this->postJson('/api/auth/register', $payload)
+            ->assertCreated()
+            ->assertExactJson(['message' => '會員註冊成功。']);
+
+        $member = Member::query()->where('email', $payload['email'])->firstOrFail();
+        $this->assertSame($payload['national_id_number'], $member->national_id_number);
+        $this->assertSame($payload['phone'], $member->phone);
+        $this->assertTrue(Hash::check($payload['password'], $member->password));
+        $this->assertNull($member->email_verified_at);
+        Notification::assertSentTo($member, EmailVerificationLinkNotification::class);
+        $this->getJson('/api/auth/user')->assertUnauthorized();
+    }
+
+    /**
+     * 登入：同一帳號的第六次請求受分鐘限流，到期後可再嘗試。
+     */
+    public function test_login_throttles_repeated_attempts_and_recovers_after_a_minute(): void
+    {
+        config()->set('cache.default', 'array');
+        $this->freezeSecond();
+        $credentials = ['email' => 'missing@example.com', 'password' => 'WrongPass123'];
+
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->withHeaders($this->statefulApiHeaders())
+                ->postJson('/api/auth/login', $credentials)
+                ->assertUnauthorized();
+        }
+
+        $this->postJson('/api/auth/login', $credentials)
+            ->assertTooManyRequests()
+            ->assertHeader('Retry-After');
+        $this->travel(61)->seconds();
+        $this->postJson('/api/auth/login', $credentials)->assertUnauthorized();
+    }
 
     /**
      * 登入：資料格式錯誤時應回傳 422。
@@ -217,6 +268,14 @@ class AuthControllerTest extends TestCase
         $response->assertOk()
             ->assertJsonPath('first_name', '小明')
             ->assertJsonPath('last_name', '王');
+
+        foreach ([
+            'id', 'national_id_number', 'email', 'email_verified_at', 'phone', 'phone_verified_at',
+            'password', 'birth_date', 'address', 'remember_token', 'deleted_at',
+            'active_national_id_number', 'active_email', 'active_phone',
+        ] as $field) {
+            $response->assertJsonMissingPath($field);
+        }
     }
 
     /**

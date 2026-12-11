@@ -3,25 +3,19 @@
 namespace App\Http\Controllers;
 
 use App\Services\VerificationService;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class VerificationController extends Controller
 {
-    /**
-     * 建構子
-     *
-     * @return void
-     */
     public function __construct(
-        private VerificationService $verificationService
+        private VerificationService $verificationService,
     ) {}
 
     /**
      * 發送簡訊驗證碼
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function sendSmsVerificationCode(Request $request)
+    public function sendSmsVerificationCode(Request $request): JsonResponse
     {
         return response()->json([
             'message' => '簡訊驗證碼發送流程待實作。',
@@ -30,10 +24,8 @@ class VerificationController extends Controller
 
     /**
      * 驗證手機
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function verifyPhone(Request $request)
+    public function verifyPhone(Request $request): JsonResponse
     {
         return response()->json([
             'message' => '手機驗證流程待實作。',
@@ -42,10 +34,8 @@ class VerificationController extends Controller
 
     /**
      * 發送電子郵件驗證連結
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function sendEmailVerificationLink(Request $request)
+    public function sendEmailVerificationLink(Request $request): JsonResponse
     {
         // 資料格式驗證
         $validated = $request->validate([
@@ -67,10 +57,8 @@ class VerificationController extends Controller
 
     /**
      * 驗證電子郵件
-     *
-     * @return \Illuminate\Http\JsonResponse
      */
-    public function verifyEmail(Request $request)
+    public function verifyEmail(Request $request): JsonResponse
     {
         // 資料格式驗證
         $validated = $request->validate([

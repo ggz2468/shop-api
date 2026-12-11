@@ -8,6 +8,8 @@
 
 本專案不使用 Sanctum Personal Access Token（Bearer Token）作為 SPA 的主要身份驗證方式。
 
+端點契約、限流、Email 驗證及手機驗證實作狀態見[會員與身份驗證 API](../api/authentication.md)。業務條件與測試對照見[會員業務規則](../business-rules/member-rules.md)及[會員測試案例](../test-cases/authentication.md)。
+
 ### 1.1 身份驗證機制
 
 | 項目 | 使用技術 |
@@ -38,7 +40,7 @@ GET /sanctum/csrf-cookie
 
 - 初始化 CSRF Protection 所需的 Cookie。
 - 後端設定 `XSRF-TOKEN` Cookie。
-- 前端 HTTP Client 必須在後續非 GET 請求中攜帶 CSRF Token。
+- 前端 HTTP Client 必須在後續 Stateful 寫入請求中攜帶 CSRF Token。
 
 ### 2.2 會員註冊
 
@@ -230,7 +232,7 @@ GET /sanctum/csrf-cookie
 
 後端會設定 `XSRF-TOKEN` Cookie。
 
-後續非 GET 請求必須在 HTTP Header 中帶上：
+Sanctum 判定為 Stateful 的 SPA 寫入請求，前端須在 HTTP Header 中帶上：
 
 ```http
 X-XSRF-TOKEN: <csrf-token>
@@ -238,7 +240,7 @@ X-XSRF-TOKEN: <csrf-token>
 
 ### 4.2 需要進行 CSRF 驗證的 HTTP Method
 
-以下 HTTP Methods 必須符合 CSRF Token 驗證要求：
+對 Sanctum 判定為 Stateful 的 API 請求，以下 HTTP Methods 必須符合 CSRF Token 驗證要求，即使該端點不需要事先登入：
 
 - POST
 - PUT
@@ -249,7 +251,7 @@ GET、HEAD、OPTIONS 等安全方法不應用來執行具有副作用的操作�
 
 ### 4.3 CSRF 錯誤處理
 
-若 CSRF Token 缺失或驗證失敗，後端應拒絕該請求。
+需要進行 CSRF 驗證的請求若缺少有效的 CSRF Token，後端會拒絕該請求。未被 Sanctum 判定為 Stateful 的 API 請求不套用這層 SPA CSRF 驗證，仍須符合端點各自的身份驗證與限流要求。
 
 預期 HTTP Status Code：
 
